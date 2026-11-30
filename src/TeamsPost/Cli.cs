@@ -20,6 +20,11 @@ public sealed class CliHost
     /// <summary>Sign in, interactively, asking for Files.ReadWrite too (sign-in --files).</summary>
     public Action<Config> SignInFiles { get; init; } = Cli.SignInFiles;
 
+    /// <summary>After a plain sign-in: what's missing for post --attach (Files.ReadWrite) and the fix, or null when
+    /// it's granted (0.5.1).</summary>
+    public Func<Config, string?> FilesPermission { get; init; } = config =>
+        Cli.GraphFor(config).ExplainMissing(TeamsChat.FileScopes, TeamsChat.FilesContext)?.Message;
+
     public Func<DateTimeOffset> Now { get; init; } = () => DateTimeOffset.Now;
     public Action<TimeSpan> Wait { get; init; } = wait => Thread.Sleep(wait);
 
@@ -121,9 +126,11 @@ public static class Cli
         }
         catch (SignInNeededException error)
         {
-            throw new FilesConsentException($"Files.ReadWrite wasn't granted: {error.Message}\n"
-                + "If the sign-in showed \"Approval required\", ask your admin to approve Files.ReadWrite (delegated) for "
-                + "Microsoft Graph Command Line Tools; post --attach can't share files until then.", error);
+            // Which kind, and the fix (0.5.1): not consented, or needing an admin, with the request for IT.
+            var why = PermissionProblems.Classify(error, TeamsChat.FileScopes, TeamsChat.FilesContext);
+            throw new FilesConsentException($"Files.ReadWrite wasn't granted: {why?.Message ?? error.Message}\n"
+                + (why?.ItRequest is { } request ? $"For IT: {request}\n" : "")
+                + "post --attach can't share files until then.", error);
         }
     }
 
@@ -161,6 +168,8 @@ public static class Cli
                 else
                     host.SignIn(config);
                 host.Out.WriteLine(options.Files ? "Signed in, with Files.ReadWrite." : "Signed in.");
+                if (!options.Files)
+                    host.Out.WriteLine($"  Files.ReadWrite (post --attach): {host.FilesPermission(config) ?? "granted"}");
                 return 0;
             }
             var attach = options.Attach is null ? null : new AttachRequest(options.Attach, options.AttachName, options.External);

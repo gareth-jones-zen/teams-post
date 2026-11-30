@@ -579,9 +579,14 @@ public class CliTests
         using var env = new Env();
         var signedIn = false;
         var output = new StringWriter();
-        Assert.Equal(0, Cli.Run(["--config", env.ConfigPath, "sign-in"], new CliHost { Out = output, Env = env.Variable, SignIn = _ => signedIn = true }));
+        Assert.Equal(0, Cli.Run(["--config", env.ConfigPath, "sign-in"], new CliHost
+        {
+            Out = output, Env = env.Variable, SignIn = _ => signedIn = true,
+            FilesPermission = _ => "Files.ReadWrite needs an admin's approval: ask IT to approve Files.ReadWrite",
+        }));
         Assert.True(signedIn);
-        Assert.Contains("Signed in.", output.ToString());
+        Assert.Equal("Signed in.\n  Files.ReadWrite (post --attach): Files.ReadWrite needs an admin's approval: ask IT to approve Files.ReadWrite\n",
+            output.ToString().ReplaceLineEndings("\n"));
     }
 
     [Fact]

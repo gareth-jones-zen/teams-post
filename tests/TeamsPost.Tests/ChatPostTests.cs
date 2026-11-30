@@ -125,6 +125,7 @@ public class ChatPostTests
         Assert.Empty(env.Records);
         Assert.Contains("Files.ReadWrite", env.Err.ToString());
         Assert.Contains("teams-post sign-in --files", env.Err.ToString());
+        Assert.Contains("no sign-in holds it: Files.ReadWrite not consented (it may need an admin) (AADSTS65001): run `teams-post sign-in --files` at a console", env.Err.ToString());
     }
 
     [Fact]

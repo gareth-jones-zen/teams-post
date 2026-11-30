@@ -58,7 +58,11 @@ Many organisations need an admin to approve one or more of these: the sign-in sh
 required" screen, where you can ask. Only the person who posted a message can edit it.
 
 **Without Files.ReadWrite, `--attach --yes` exits 3** with nothing uploaded or sent (run unattended, it never opens a
-browser to ask), so whatever runs it can hold the post back and say why.
+browser to ask), so whatever runs it can hold the post back and say why. The message says which kind it is: **not
+consented** (run `teams-post sign-in --files` and accept the prompt), **needs an admin's approval** (admin-only, or
+users here can't consent to it: ask IT, naming the permission and the app with its id; `sign-in --files` prints the
+request for IT word for word), or the sign-in itself (run `teams-post sign-in`). **`sign-in`** ends with a line saying
+whether Files.ReadWrite is granted, and if not, which kind and the fix.
 
 ## Sharing settings with other tools: `base`
 

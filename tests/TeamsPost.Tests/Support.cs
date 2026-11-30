@@ -63,7 +63,8 @@ public sealed partial class FakeTeams : HttpMessageHandler
         {
             Scopes.Add(scopes);
             if (RefuseFiles && scopes.Contains("Files.ReadWrite"))
-                throw new SignInNeededException("No cached sign-in for Files.ReadWrite, or it has expired. (fake)");
+                throw new SignInNeededException("Files.ReadWrite isn't consented for this sign-in (AADSTS65001). (fake)",
+                    PermissionProblems.FromMsal("invalid_grant", "ConsentRequired", "AADSTS65001", ["Files.ReadWrite"], new PermissionContext("x")));
             return Task.FromResult("token");
         },
         delay: (_, _) => Task.CompletedTask);
@@ -417,6 +418,7 @@ public sealed class Env : IDisposable
             Now = () => new DateTimeOffset(2026, 11, 17, 10, 30, 0, TimeSpan.Zero),
             Wait = Waits.Add,
             RunLock = (_, _) => new Nothing(),
+            FilesPermission = _ => null,
         });
     }
 

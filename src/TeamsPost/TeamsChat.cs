@@ -115,6 +115,14 @@ public sealed partial class TeamsChat(GraphClient graph)
     /// when first needed, as editing's Chat.ReadWrite is.</summary>
     public static readonly string[] FileScopes = ["Files.ReadWrite"];
 
+    /// <summary>What Files.ReadWrite is for, and the command that asks for it, for a message that says which kind of
+    /// problem it is (0.5.1, background-tools-lib's PermissionProblems).</summary>
+    public static PermissionContext FilesContext { get; } = new("teams-post")
+    {
+        Feature = "post --attach: sharing a file in a chat",
+        ConsentCommand = "teams-post sign-in --files",
+    };
+
     /// <summary>The folder in a person's OneDrive where Teams keeps the files they attach in chats.</summary>
     public const string ChatFilesFolder = "Microsoft Teams Chat Files";
     public static readonly string[] MeScopes = ["User.Read"];
@@ -203,10 +211,11 @@ public sealed partial class TeamsChat(GraphClient graph)
         }
         catch (SignInNeededException error)
         {
+            // Which kind, and the fix (0.5.1): not consented (sign-in --files), needing an admin, or the sign-in itself.
+            var why = Graph.Explain(error, FileScopes, FilesContext);
             throw new FilesConsentException(
                 "Attaching a file needs the Files.ReadWrite permission (to upload it to your OneDrive and share it with the "
-                + $"chat's members), and no sign-in holds it. {error.Message}\n"
-                + "At a console, run: teams-post sign-in --files. If it shows \"Approval required\", an admin has to approve it.",
+                + $"chat's members), and no sign-in holds it: {why?.Message ?? error.Message}.",
                 error);
         }
     }
