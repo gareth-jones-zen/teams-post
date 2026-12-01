@@ -40,7 +40,8 @@ public class ChatPostTests
         Assert.Null(body["attachments"]);
         Assert.Contains("Read back OK.", env.Out.ToString());
         var record = Assert.Single(env.Records);
-        Assert.Equal((Commands.ChatTarget, Chat, "posted", (string?)null), (record.Target, record.Chat, record.Status, record.Attachment));
+        Assert.Equal((Commands.ChatTarget, Chat, "posted"), (record.Target, record.Chat, record.Status));
+        Assert.Empty(record.Attachments);
 
         // never twice: the same file to the same chat is refused, whether by post or reply, unless --again
         Assert.Equal(1, env.Run("post", "--chat", Chat, env.MessageFile, "--yes"));
@@ -111,7 +112,8 @@ public class ChatPostTests
 
         Assert.Contains("Read back OK.", env.Out.ToString());
         var record = Assert.Single(env.Records);
-        Assert.Equal(("item-1", name), (record.Attachment, record.AttachmentName));
+        Assert.Equal(["item-1"], record.Attachments);
+        Assert.Equal([name], record.AttachmentNames);
         Assert.Contains(env.Teams.Scopes, s => s.SequenceEqual(["Files.ReadWrite"]));
     }
 
@@ -159,7 +161,7 @@ public class ChatPostTests
         using var env = Scene();
         env.Teams.DropAttachments = true;
         Assert.Equal(1, env.Run("post", "--chat", Chat, env.MessageFile, "--attach", env.Combine("transcript.md"), "--yes"));
-        Assert.Contains("the attached file isn't there", env.Out.ToString());
+        Assert.Contains("the attached file transcript.md isn't there", env.Out.ToString());
     }
 
     [Fact]
@@ -188,5 +190,229 @@ public class ChatPostTests
         Assert.Equal(2, env.Run("post", "--chat", Chat, env.MessageFile, "--external"));
         Assert.Equal(2, env.Run("post", "--chat", Chat, env.MessageFile, "--attach", env.Combine("transcript.md"), "--name", "a/b.md"));
         Assert.Equal(1, env.Run("post", "--chat", Chat, env.MessageFile, "--attach", env.Combine("missing.md")));
+    }
+
+    // ---------------------------------------------------------------- several files in one post
+
+    /// <summary>Writes these files beside the message (content: the name) and returns their paths.</summary>
+    private static string[] Files(Env env, params string[] names)
+    {
+        foreach (var name in names)
+            File.WriteAllText(env.Combine(name), $"content of {name}\n");
+        return names.Select(n => env.Combine(n)).ToArray();
+    }
+
+    private static string[] AttachArgs(params string[] files) => files.SelectMany(f => new[] { "--attach", f }).ToArray();
+
+    [Fact]
+    public void Each_name_pairs_with_the_attach_before_it_and_a_file_without_one_keeps_its_own()
+    {
+        using var env = Scene();
+        var (a, b, c) = (env.Combine("a.pdf"), env.Combine("b.md"), env.Combine("c.txt"));
+        Files(env, "a.pdf", "b.md", "c.txt");
+        Assert.Equal(0, env.Run("post", "--chat", Chat, env.MessageFile,
+            "--attach", a, "--name", "Review.pdf", "--attach", b, "--attach", c, "--name=Notes.txt"));
+        var lines = env.Out.ToString().Split('\n').Select(l => l.TrimEnd('\r')).ToList();
+        Assert.Equal(["Attached: Review.pdf (17 bytes)", "Attached: b.md (16 bytes)", "Attached: Notes.txt (17 bytes)"],
+            lines.Where(l => l.StartsWith("Attached:", StringComparison.Ordinal)).ToList());
+        Assert.Contains("All 3 uploaded to your OneDrive (Microsoft Teams Chat Files) and shared, read-only, with 2 by name: Alex Example, Sam Sample.", lines);
+        Assert.Equal(0, env.Teams.Writes);
+    }
+
+    [Theory]
+    [InlineData("--name First.pdf --attach a.pdf")]                                 // a --name before any --attach
+    [InlineData("--attach a.pdf --name A.pdf --name B.pdf")]                        // two names for one file
+    [InlineData("--attach a.pdf --name Same.md --attach b.md --name same.md")]      // two files, one name
+    [InlineData("--attach a.pdf --attach a.pdf")]                                   // the same file twice, same name
+    [InlineData("--attach a.pdf --attach b.md --name bad|name.md")]                 // a name OneDrive refuses
+    public void Names_that_dont_pair_or_clash_are_refused_before_anything_is_sent(string options)
+    {
+        using var env = Scene();
+        Files(env, "a.pdf", "b.md");
+        var args = options.Split(' ').Select(o => o is "a.pdf" or "b.md" ? env.Combine(o) : o);
+        Assert.Equal(2, env.Run(["post", "--chat", Chat, env.MessageFile, .. args, "--yes"]));
+        Assert.Equal(0, env.Teams.Writes);
+        Assert.Empty(env.Teams.Files);
+    }
+
+    [Fact]
+    public void Ten_files_is_the_limit_and_eleven_are_refused_with_nothing_uploaded()
+    {
+        using var env = Scene();
+        var ten = Files(env, [.. Enumerable.Range(1, 10).Select(n => $"f{n}.md")]);
+        Assert.Equal(0, env.Run(["post", "--chat", Chat, env.MessageFile, .. AttachArgs(ten)]));
+        Assert.Contains("All 10 uploaded", env.Out.ToString());
+
+        var eleven = Files(env, [.. Enumerable.Range(1, 11).Select(n => $"f{n}.md")]);
+        Assert.Equal(2, env.Run(["post", "--chat", Chat, env.MessageFile, .. AttachArgs(eleven), "--yes"]));
+        Assert.Contains("a post takes up to 10 files", env.Err.ToString());
+        Assert.Equal(0, env.Teams.Writes);
+        Assert.Empty(env.Teams.Files);
+        Assert.Empty(env.Records);
+
+        // and the same limit holds for a caller that doesn't come through the command line
+        var request = new AttachRequest([.. eleven.Select(f => new AttachFile(f, null))], false);
+        Assert.Throws<UsageException>(() => Commands.ReadAttachments(request));
+    }
+
+    [Fact]
+    public void Every_file_is_checked_before_the_first_is_uploaded()
+    {
+        using var env = Scene();
+        var (a, b) = (Files(env, "a.pdf")[0], Files(env, "b.md")[0]);
+
+        // the third is missing: the first two aren't uploaded
+        Assert.Equal(1, env.Run(["post", "--chat", Chat, env.MessageFile, .. AttachArgs(a, b, env.Combine("missing.md")), "--yes"]));
+        Assert.Contains("No file to attach at", env.Err.ToString());
+        Assert.Contains("missing.md", env.Err.ToString());
+
+        // the third is too big: the same
+        File.WriteAllBytes(env.Combine("big.bin"), new byte[Commands.MaxAttachBytes + 1]);
+        Assert.Equal(1, env.Run(["post", "--chat", Chat, env.MessageFile, .. AttachArgs(a, b, env.Combine("big.bin")), "--yes"]));
+        Assert.Contains("up to 4 MB", env.Err.ToString());
+
+        Assert.Equal(0, env.Teams.Writes);
+        Assert.Empty(env.Teams.Files);
+        Assert.Empty(env.Records);
+        Assert.DoesNotContain(env.Teams.Scopes, s => s.Contains("Files.ReadWrite"));
+    }
+
+    [Fact]
+    public void Several_files_are_each_uploaded_and_shared_then_posted_in_one_message_and_all_read_back()
+    {
+        using var env = Scene();
+        var files = Files(env, "a.pdf", "b.md", "c.txt");
+        Assert.Equal(0, env.Run(["post", "--chat", Chat, env.MessageFile, "--attach", files[0], "--name", "Review.pdf", "--attach", files[1], "--attach", files[2], "--yes"]));
+
+        // each file uploaded then shared, in order, then one message
+        var writes = env.Teams.Requests.Where(r => r.Method is "PUT" or "POST").Select(r => (r.Method, r.Url)).ToList();
+        Assert.Equal([
+            ("PUT", "/v1.0/me/drive/root:/Microsoft Teams Chat Files/Review.pdf:/content"),
+            ("POST", "/v1.0/me/drive/items/item-1/invite"),
+            ("PUT", "/v1.0/me/drive/root:/Microsoft Teams Chat Files/b.md:/content"),
+            ("POST", "/v1.0/me/drive/items/item-2/invite"),
+            ("PUT", "/v1.0/me/drive/root:/Microsoft Teams Chat Files/c.txt:/content"),
+            ("POST", "/v1.0/me/drive/items/item-3/invite"),
+            ("POST", $"/v1.0/chats/{Chat}/messages"),
+        ], writes);
+        Assert.All(env.Teams.Invites, invite => Assert.Equal(2, invite.Body["recipients"]!.AsArray().Count));
+
+        // one message: a tag per file at the end of the body, and a reference attachment per file, in order
+        var body = Posted(env);
+        var guids = new[] { "item-1", "item-2", "item-3" }.Select(i => FakeTeams.GuidOf(i).ToLowerInvariant()).ToList();
+        Assert.EndsWith("</p>" + string.Concat(guids.Select(g => $"<attachment id=\"{g}\"></attachment>")), (string?)body["body"]!["content"]);
+        var attachments = body["attachments"]!.AsArray();
+        Assert.Equal<string?>(guids, attachments.Select(a => (string?)a!["id"]).ToList());
+        Assert.Equal(["Review.pdf", "b.md", "c.txt"], attachments.Select(a => (string?)a!["name"]).ToList());
+        Assert.All(attachments, a => Assert.Equal("reference", (string?)a!["contentType"]));
+        Assert.Single(env.Teams.Messages);
+
+        Assert.Contains("Read back OK.", env.Out.ToString());
+        var record = Assert.Single(env.Records);
+        Assert.Equal(["item-1", "item-2", "item-3"], record.Attachments);
+        Assert.Equal(["Review.pdf", "b.md", "c.txt"], record.AttachmentNames);
+
+        // recorded once per chat, and not edited by teams-post
+        Assert.Equal(1, env.Run(["post", "--chat", Chat, env.MessageFile, .. AttachArgs(files), "--yes"]));
+        Assert.Contains("was already sent to this chat", env.Out.ToString());
+        Assert.Equal(1, env.Run("edit", env.MessageFile, "--yes"));
+        Assert.Contains("with 3 files attached (Review.pdf, b.md, c.txt)", env.Out.ToString());
+        Assert.Single(env.Teams.Messages);
+    }
+
+    [Fact]
+    public void Without_Files_ReadWrite_none_of_several_files_is_uploaded()
+    {
+        using var env = Scene();
+        env.Teams.RefuseFiles = true;
+        Assert.Equal(3, env.Run(["post", "--chat", Chat, env.MessageFile, .. AttachArgs(Files(env, "a.pdf", "b.md")), "--yes"]));
+        Assert.Equal(0, env.Teams.Writes);
+        Assert.Empty(env.Records);
+    }
+
+    [Fact]
+    public void An_upload_that_fails_part_way_posts_nothing_and_says_what_is_already_uploaded()
+    {
+        using var env = Scene();
+        env.Teams.UploadRefused.Add("c.txt");
+        Assert.Equal(1, env.Run(["post", "--chat", Chat, env.MessageFile, .. AttachArgs(Files(env, "a.pdf", "b.md", "c.txt")), "--yes"]));
+        var output = env.Out.ToString();
+        Assert.Contains("Not sent: the upload of c.txt failed", output);
+        Assert.Contains("Nothing was posted. Already uploaded to your OneDrive (Microsoft Teams Chat Files): a.pdf, b.md, shared with the chat's members.", output);
+        Assert.Empty(env.Teams.Messages);
+        Assert.Empty(env.Records);
+        Assert.Equal(["Microsoft Teams Chat Files/a.pdf", "Microsoft Teams Chat Files/b.md"], env.Teams.Files.Values.Select(f => f.Path).ToList());
+    }
+
+    [Fact]
+    public void A_share_that_fails_part_way_posts_nothing_and_says_which_file_is_unshared()
+    {
+        using var env = Scene();
+        var files = Files(env, "a.pdf", "b.md");
+        // the second file's invite fails for Sam: the first is shared, the second uploaded but not
+        var share = 0;
+        env.Teams.BeforeInvite = () =>
+        {
+            if (++share == 2)
+                env.Teams.ShareFails.Add("sam.sample@example.com");
+        };
+        Assert.Equal(1, env.Run(["post", "--chat", Chat, env.MessageFile, .. AttachArgs(files), "--yes"]));
+        Assert.Contains("Not sent: b.md couldn't be shared with Sam Sample", env.Out.ToString());
+        Assert.Contains("Already uploaded to your OneDrive (Microsoft Teams Chat Files): a.pdf, b.md; shared with the chat's members: a.pdf.", env.Out.ToString());
+        Assert.Empty(env.Teams.Messages);
+        Assert.Empty(env.Records);
+    }
+
+    [Fact]
+    public void A_read_back_missing_one_of_several_files_says_which()
+    {
+        using var env = Scene();
+        env.Teams.DropAttachmentNamed = "b.md";
+        Assert.Equal(1, env.Run(["post", "--chat", Chat, env.MessageFile, .. AttachArgs(Files(env, "a.pdf", "b.md")), "--yes"]));
+        Assert.Contains("Read back DIFFERENT: the attached file b.md isn't there", env.Out.ToString());
+        Assert.Single(env.Teams.Messages);   // and it isn't sent again
+        Assert.Equal(1, env.Run(["post", "--chat", Chat, env.MessageFile, .. AttachArgs(Files(env, "a.pdf", "b.md")), "--yes"]));
+        Assert.Single(env.Teams.Messages);
+    }
+
+    [Fact]
+    public void A_record_from_0_5_with_one_attachment_reads_as_a_list_and_still_blocks_a_second_post_and_an_edit()
+    {
+        using var env = Scene();
+        var state = env.Combine("posts.json");
+        File.WriteAllText(state, new JsonArray(new JsonObject
+        {
+            ["file"] = env.MessageFile, ["target"] = Commands.ChatTarget, ["chat"] = Chat, ["id"] = "1763371234567",
+            ["created"] = "2026-11-17T10:30:01Z", ["sha256"] = "0", ["status"] = "posted", ["posted_at"] = "2026-11-17T10:30:00+00:00",
+            ["attachment"] = "item-9", ["attachment_name"] = "transcript.md",
+        }).ToJsonString());
+
+        var record = Assert.Single(env.Records);
+        Assert.Equal(["item-9"], record.Attachments);
+        Assert.Equal(["transcript.md"], record.AttachmentNames);
+
+        Assert.Equal(1, env.Run("post", "--chat", Chat, env.MessageFile, "--yes"));
+        Assert.Contains("was already sent to this chat", env.Out.ToString());
+        Assert.Equal(1, env.Run("edit", env.MessageFile, "--yes"));
+        Assert.Contains("was posted with a file attached (transcript.md)", env.Out.ToString());
+        Assert.Equal(0, env.Teams.Writes);
+
+        // saved again (as any later post does), it's written as lists, and still reads the same
+        var store = new PostStore(state);
+        store.Save(store.Load());
+        var saved = JsonNode.Parse(File.ReadAllText(state))![0]!;
+        Assert.Equal(["item-9"], saved["attachments"]!.AsArray().Select(n => (string?)n).ToList());
+        Assert.Null(saved["attachment"]);
+        Assert.Equal(["transcript.md"], Assert.Single(env.Records).AttachmentNames);
+    }
+
+    [Fact]
+    public void A_post_without_files_records_no_attachments()
+    {
+        using var env = Scene();
+        Assert.Equal(0, env.Run("post", "--chat", Chat, env.MessageFile, "--yes"));
+        var saved = JsonNode.Parse(File.ReadAllText(env.Combine("posts.json")))![0]!.AsObject();
+        Assert.False(saved.ContainsKey("attachments"));
+        Assert.False(saved.ContainsKey("attachment"));
     }
 }

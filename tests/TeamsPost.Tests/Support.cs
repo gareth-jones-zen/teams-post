@@ -88,6 +88,9 @@ public sealed partial class FakeTeams : HttpMessageHandler
     /// <summary>Drops a reply's quote (its attachments) as Teams stores it.</summary>
     public bool DropAttachments { get; set; }
 
+    /// <summary>Drops just the attachment of this name as Teams stores the message.</summary>
+    public string? DropAttachmentNamed { get; set; }
+
     public Chat AddChat(string id, string type = "group", string? topic = null, params (string Id, string Name)[] others)
     {
         var chat = new Chat { Id = id, Type = type, Topic = topic, Members = [(MeId, MeName), .. others] };
@@ -262,7 +265,8 @@ public sealed partial class FakeTeams : HttpMessageHandler
 
         target.Html = Store((string)payload["body"]!["content"]!);
         target.Mentions = DropMentions || payload["mentions"] is not JsonArray mentions ? [] : (JsonArray)mentions.DeepClone();
-        target.Attachments = DropAttachments || payload["attachments"] is not JsonArray attachments ? [] : (JsonArray)attachments.DeepClone();
+        target.Attachments = DropAttachments || payload["attachments"] is not JsonArray attachments ? []
+            : new JsonArray([.. attachments.Where(a => DropAttachmentNamed is null || (string?)a!["name"] != DropAttachmentNamed).Select(a => a!.DeepClone())]);
         if (answer.StatusCode == HttpStatusCode.Created)
             answer = Json(HttpStatusCode.Created, ToJson(target));
         if (LoseNextWrite)
@@ -296,6 +300,12 @@ public sealed partial class FakeTeams : HttpMessageHandler
     /// <summary>Emails the invite gives an error for (a 207).</summary>
     public HashSet<string> ShareFails { get; } = [];
 
+    /// <summary>Called as each invite arrives, before it's answered (to change ShareFails part-way through).</summary>
+    public Action? BeforeInvite { get; set; }
+
+    /// <summary>File names whose upload OneDrive refuses (a 403).</summary>
+    public HashSet<string> UploadRefused { get; } = [];
+
     /// <summary>Files in the signed-in person's OneDrive, by item id: their path and content.</summary>
     public Dictionary<string, (string Path, byte[] Content)> Files { get; } = [];
 
@@ -317,7 +327,9 @@ public sealed partial class FakeTeams : HttpMessageHandler
         if (UploadRoute().Match(path) is { Success: true } upload && request.Method == HttpMethod.Put)
         {
             var at = upload.Groups[1].Value;
-            var id = Files.FirstOrDefault(f => f.Value.Path == at).Key ?? $"item-{Files.Count + 1}";
+            if (UploadRefused.Contains(at[(at.LastIndexOf('/') + 1)..]))
+                return Json(HttpStatusCode.Forbidden, new JsonObject { ["error"] = "upload refused (fake)" });
+            var id =Files.FirstOrDefault(f => f.Value.Path == at).Key ?? $"item-{Files.Count + 1}";
             Files[id] = (at, request.Content!.ReadAsByteArrayAsync().GetAwaiter().GetResult());
             return Json(HttpStatusCode.Created, new JsonObject { ["id"] = id, ["name"] = at[(at.LastIndexOf('/') + 1)..] });
         }
@@ -337,6 +349,7 @@ public sealed partial class FakeTeams : HttpMessageHandler
             });
         if (request.Method == HttpMethod.Post && item.Groups[2].Success)
         {
+            BeforeInvite?.Invoke();
             var invite = JsonNode.Parse(body!)!;
             Invites.Add((itemId, invite));
             var value = new JsonArray();

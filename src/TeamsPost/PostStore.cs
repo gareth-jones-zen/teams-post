@@ -14,9 +14,10 @@ public sealed record PostRecord(string File, string Target, string Chat, string?
     /// <summary>A reply (Target "(reply)"): the message it quoted, if any.</summary>
     public string? ReplyTo { get; init; }
 
-    /// <summary>A post with a file attached (post --chat --attach): the file's OneDrive item id and name.</summary>
-    public string? Attachment { get; init; }
-    public string? AttachmentName { get; init; }
+    /// <summary>A post with files attached (post --chat --attach): each file's OneDrive item id and name, in order;
+    /// empty for none.</summary>
+    public IReadOnlyList<string> Attachments { get; init; } = [];
+    public IReadOnlyList<string> AttachmentNames { get; init; } = [];
 
     public bool Landed => Status == "posted" && !string.IsNullOrEmpty(Id);
 }
@@ -62,12 +63,16 @@ public sealed class PostStore(string path)
         foreach (var item in items)
         {
             string? Text(string key) => item?[key] is JsonValue v && v.TryGetValue<string>(out var s) ? s : null;
+            // A list ("attachments", "attachment_names"), or the one file 0.5 recorded ("attachment", "attachment_name").
+            List<string> Texts(string key, string single) =>
+                item?[key] is JsonArray list ? list.Select(n => n is JsonValue v && v.TryGetValue<string>(out var s) ? s : "").ToList()
+                : Text(single) is { } one ? [one] : [];
             records.Add(new PostRecord(Text("file") ?? "", Text("target") ?? "", Text("chat") ?? "", Text("id"), Text("created"),
                 Text("sha256") ?? "", Text("status") ?? "posted", Text("posted_at") ?? "", Text("edited_at"), Text("edit_unknown"))
             {
                 ReplyTo = Text("reply_to"),
-                Attachment = Text("attachment"),
-                AttachmentName = Text("attachment_name"),
+                Attachments = Texts("attachments", "attachment"),
+                AttachmentNames = Texts("attachment_names", "attachment_name"),
             });
         }
         return records;
@@ -95,10 +100,10 @@ public sealed class PostStore(string path)
                 item["edit_unknown"] = r.EditUnknown;
             if (r.ReplyTo is not null)
                 item["reply_to"] = r.ReplyTo;
-            if (r.Attachment is not null)
-                item["attachment"] = r.Attachment;
-            if (r.AttachmentName is not null)
-                item["attachment_name"] = r.AttachmentName;
+            if (r.Attachments.Count > 0)
+                item["attachments"] = new JsonArray([.. r.Attachments.Select(a => (JsonNode?)a)]);
+            if (r.AttachmentNames.Count > 0)
+                item["attachment_names"] = new JsonArray([.. r.AttachmentNames.Select(a => (JsonNode?)a)]);
             array.Add((JsonNode)item);
         }
         Directory.CreateDirectory(System.IO.Path.GetDirectoryName(System.IO.Path.GetFullPath(Path))!);

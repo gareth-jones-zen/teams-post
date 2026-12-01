@@ -187,15 +187,18 @@ public static partial class Commands
             if (targets.Count > 1)
                 throw new UsageException($"{full} was posted to {string.Join(" and ", targets)}: say which with --target.");
             record = landed[^1];
-            if (record.Attachment is not null)
-            {
-                session.Out.WriteLine($"{full} was posted with a file attached ({record.AttachmentName}), and teams-post doesn't edit those: edit it in Teams.");
-                return 1;
-            }
             target = record.Target == ChatTarget
                 ? new Target(ChatTarget, new ChatDestination(record.Chat), Mention.None)
                 : config.TargetNamed(record.Target);
             messageId = record.Id!;
+        }
+        if (record is { Attachments.Count: > 0 })
+        {
+            // An edit replaces the body, attachment tags and all, so it would take the files off the message.
+            var what = (record.Attachments.Count == 1 ? "a file attached" : $"{record.Attachments.Count} files attached")
+                       + (record.AttachmentNames.Count > 0 ? $" ({string.Join(", ", record.AttachmentNames)})" : "");
+            session.Out.WriteLine($"{record.File} was posted with {what}, and teams-post doesn't edit those: edit it in Teams.");
+            return 1;
         }
 
         var chatId = record?.Chat is { Length: > 0 } recorded ? recorded : target.ChatId;
@@ -328,7 +331,7 @@ public static partial class Commands
     }
 
     private static int ReadBack(Session session, TeamsChat chat, string targetName, string chatId, string messageId, string html, Mention mention,
-        string? quotedId = null, string? attachmentId = null)
+        string? quotedId = null, IReadOnlyList<DriveFile>? attached = null)
     {
         ChatMessage? back = null;
         for (var attempt = 1; back is null; attempt++)
@@ -351,8 +354,12 @@ public static partial class Commands
         var problem = Mismatch(html, mention, chatId, back);
         if (quotedId is not null && !back.Attachments.Any(a => a.Id == quotedId && a.ContentType == "messageReference"))
             problem = (problem is null ? "" : problem + "; ") + $"the quote of message {quotedId} isn't there";
-        if (attachmentId is not null && !back.Attachments.Any(a => a.Id == attachmentId && a.ContentType == "reference"))
-            problem = (problem is null ? "" : problem + "; ") + "the attached file isn't there";
+        // Every attached file must be on the message, each as a reference attachment.
+        var missing = (attached ?? []).Where(f => !back.Attachments.Any(a => a.Id == f.AttachmentId && a.ContentType == "reference"))
+            .Select(f => f.Name).ToList();
+        if (missing.Count > 0)
+            problem = (problem is null ? "" : problem + "; ")
+                      + (missing.Count == 1 ? $"the attached file {missing[0]} isn't there" : $"the attached files {string.Join(", ", missing)} aren't there");
         if (problem is not null)
         {
             session.Log($"read back {messageId}: different ({problem})");

@@ -56,8 +56,8 @@ public static class Cli
         "                                                asks for Files.ReadWrite, which post --attach needs\n" +
         "    teams-post post <target> <file.md>          show what would be posted (sends nothing)\n" +
         "    teams-post post <target> <file.md> --yes    post it, then read it back\n" +
-        "    teams-post post --chat <chat id> <file.md> [--attach FILE] [--yes]\n" +
-        "                                                the same, into any chat you're in, by its id; --attach\n" +
+        "    teams-post post --chat <chat id> <file.md> [--attach FILE [--name NAME]]... [--yes]\n" +
+        "                                                the same, into any chat you're in, by its id; each --attach\n" +
         "                                                uploads a file and shares it with the chat's members\n" +
         "    teams-post edit <file.md>                   show what would change in the message it was posted as\n" +
         "    teams-post edit <file.md> --yes             edit that message, then read it back\n" +
@@ -71,9 +71,11 @@ public static class Cli
         "        --id MESSAGE_ID          edit: a message by its id (with --target), when there's no record\n" +
         "        --to MESSAGE_ID          reply: quote that message, as Teams' own Reply does\n" +
         "        --chat CHAT_ID           post: to this chat (one you're in) instead of a target\n" +
-        "        --attach FILE            post --chat: attach this file (up to 4 MB), shared with the chat's members by name\n" +
-        "        --name NAME              post --attach: the name it's uploaded and shown as (default: the file's own)\n" +
-        "        --external               post --attach: share it with members outside your organisation too\n" +
+        "        --attach FILE            post --chat: attach this file (up to 4 MB), shared with the chat's members by name;\n" +
+        "                                 again for each file, up to 10 a post\n" +
+        "        --name NAME              post --attach: the name the --attach before it is uploaded and shown as\n" +
+        "                                 (default: the file's own)\n" +
+        "        --external               post --attach: share the files with members outside your organisation too\n" +
         "        --hours N                unanswered: look back N hours (default: [unanswered], else 48)\n" +
         "        --json                   unanswered: as JSON\n\n" +
         "options:\n" +
@@ -92,7 +94,7 @@ public static class Cli
         public string? Config;
         public string Command = "";
         public bool Yes, Again, Json, External, Files;
-        public string? Attach, AttachName;
+        public List<AttachFile> Attach = [];
         public int? Hours;
         public string? Chat, To;
         public string? Target, File, Id;
@@ -172,7 +174,7 @@ public static class Cli
                     host.Out.WriteLine($"  Files.ReadWrite (post --attach): {host.FilesPermission(config) ?? "granted"}");
                 return 0;
             }
-            var attach = options.Attach is null ? null : new AttachRequest(options.Attach, options.AttachName, options.External);
+            var attach = options.Attach.Count == 0 ? null : new AttachRequest(options.Attach, options.External);
             GraphClient? graph = null;
             var session = new Session
             {
@@ -305,10 +307,18 @@ public static class Cli
                     options.Chat = Value(name, ref i, arg);
                     break;
                 case ("post", "--attach"):
-                    options.Attach = Value(name, ref i, arg);
+                    options.Attach.Add(new AttachFile(Value(name, ref i, arg), null));
+                    if (options.Attach.Count > TeamsPost.Commands.MaxAttachments)
+                        throw new ArgumentsException($"argument --attach: a post takes up to {TeamsPost.Commands.MaxAttachments} files (Teams' own limit); nothing was uploaded or sent");
                     break;
                 case ("post", "--name"):
-                    options.AttachName = Value(name, ref i, arg);
+                    // names the --attach just before it
+                    var attachName = Value(name, ref i, arg);
+                    if (options.Attach.Count == 0)
+                        throw new ArgumentsException("argument --name: goes after the --attach FILE it names");
+                    if (options.Attach[^1].Name is { } named)
+                        throw new ArgumentsException($"argument --name: {options.Attach[^1].File} is already named '{named}' (each --name follows its own --attach)");
+                    options.Attach[^1] = options.Attach[^1] with { Name = attachName };
                     break;
                 case ("post", "--external"):
                     options.External = true;
@@ -356,7 +366,7 @@ public static class Cli
                 options.File = Take("file");
                 break;
             case "post":
-                if (options.Attach is not null || options.AttachName is not null || options.External)
+                if (options.Attach.Count > 0 || options.External)
                     throw new ArgumentsException("--attach, --name and --external go with --chat <chat id>");
                 options.Target = Take("target, file");
                 options.File = Take("file");
@@ -376,8 +386,8 @@ public static class Cli
         }
         if (positional.Count > 0)
             throw new ArgumentsException($"unrecognized arguments: {string.Join(" ", positional)}");
-        if (options.Attach is null && (options.AttachName is not null || options.External))
-            throw new ArgumentsException("--name and --external go with --attach");
+        if (options.Attach.Count == 0 && options.External)
+            throw new ArgumentsException("--external goes with --attach");
         return options;
     }
 }
