@@ -600,6 +600,7 @@ public class CliTests
             Err = error,
             Env = env.Variable,
             Graph = _ => throw new M365Graph.SignInNeededException("At a console, run: teams-post sign-in"),
+            SettleWith = Env.Quiet,
         };
         Assert.Equal(2, Cli.Run(["--config", env.ConfigPath, "show", "marketing"], host));
         Assert.Contains("teams-post sign-in", error.ToString());

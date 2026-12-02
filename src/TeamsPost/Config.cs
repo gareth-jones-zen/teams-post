@@ -3,6 +3,7 @@ using System.Text.RegularExpressions;
 using PyCompat;
 using Tomlyn;
 using Tomlyn.Model;
+using WinBackground;
 
 namespace TeamsPost;
 
@@ -119,7 +120,8 @@ public sealed partial class Config
 
     /// <summary>Every top-level setting: the strict check's list, and what a base file may supply.</summary>
     public static readonly string[] KnownKeys =
-        ["login_hint", "tenant", "msal_cache", "state_file", "log_file", "draft_marker", "strip_frontmatter", "target", "unanswered"];
+        ["login_hint", "tenant", "msal_cache", "state_file", "log_file", "draft_marker", "strip_frontmatter", "target", "unanswered",
+         Settling.SettingName];
 
     private static readonly string[] TopKeys = KnownKeys;
 
@@ -135,6 +137,10 @@ public sealed partial class Config
     public bool StripFrontmatter { get; init; } = true;
     public IReadOnlyDictionary<string, Target> Targets { get; init; } = new Dictionary<string, Target>();
     public UnansweredSettings Unanswered { get; init; } = new();
+
+    /// <summary>settle_minutes (usually from the base): how long after a wake or logon a read's network, sign-in or
+    /// file-lock failure is retried quietly (0.7.0); 0 turns it off.</summary>
+    public int SettleMinutes { get; init; } = Settling.DefaultMinutes;
 
     /// <summary>The target by name. Throws UsageException naming the ones there are.</summary>
     public Target TargetNamed(string name) =>
@@ -205,6 +211,16 @@ public sealed partial class Config
             if (!TopKeys.Contains(key))
                 throw new UsageException($"{full}: unknown setting '{key}' (known: {string.Join(", ", TopKeys)}).");
 
+        int settleMinutes;
+        try
+        {
+            settleMinutes = Settling.MinutesFrom(raw, full);
+        }
+        catch (FormatException error)
+        {
+            throw new UsageException(error.Message);
+        }
+
         var folder = System.IO.Path.GetDirectoryName(full)!;
         var local = Local(env);
         var targets = new Dictionary<string, Target>(StringComparer.Ordinal);
@@ -234,6 +250,7 @@ public sealed partial class Config
             },
             Targets = targets,
             Unanswered = raw.TryGetValue("unanswered", out var u) ? ReadUnanswered(full, u) : new UnansweredSettings(),
+            SettleMinutes = settleMinutes,
         };
     }
 

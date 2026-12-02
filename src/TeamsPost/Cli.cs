@@ -28,6 +28,10 @@ public sealed class CliHost
     public Func<DateTimeOffset> Now { get; init; } = () => DateTimeOffset.Now;
     public Action<TimeSpan> Wait { get; init; } = wait => Thread.Sleep(wait);
 
+    /// <summary>How a read is retried just after a wake or logon (0.7.0); the machine's wakes and real waits when
+    /// null. Tests give a fake clock and wake.</summary>
+    public SettleOptions? SettleWith { get; init; }
+
     /// <summary>The run lock: wait up to the seconds given; null if it wasn't free by then.</summary>
     public Func<string, double, IDisposable?> RunLock { get; init; } = (name, seconds) =>
     {
@@ -162,6 +166,7 @@ public static class Cli
                 return 0;
             }
             var config = TeamsPost.Config.Load(options.Config, host.Env);
+            Settling.Window = TimeSpan.FromMinutes(config.SettleMinutes);
             var log = Logger.Create(config.LogFile);
             if (options.Command == "sign-in")
             {
@@ -185,20 +190,39 @@ public static class Cli
                 Now = host.Now,
                 Wait = host.Wait,
             };
-            switch (options.Command)
+            // Reads and previews send nothing, so a network, sign-in or file-lock failure in the first minutes after
+            // a wake or logon is retried quietly (15 s, then every 30 s) until the window has passed (0.7.0). A post,
+            // edit or reply for real is never retried here: one that failed part-way may have uploaded or sent.
+            Func<int>? read = options.Command switch
             {
-                case "show":
-                    return TeamsPost.Commands.Show(session, options.Target!, options.Id, options.Last);
-                case "post" when !options.Yes && options.Chat is not null:
-                    return TeamsPost.Commands.PostToChat(session, options.Chat, options.File!, attach, false, options.Again);
-                case "post" when !options.Yes:
-                    return TeamsPost.Commands.Post(session, options.Target!, options.File!, false, options.Again);
-                case "edit" when !options.Yes:
-                    return TeamsPost.Commands.Edit(session, options.File!, false, options.Target, options.Id);
-                case "unanswered":
-                    return TeamsPost.Commands.Unanswered(session, options.Hours, options.Json);
-                case "reply" when !options.Yes:
-                    return TeamsPost.Commands.Reply(session, options.Chat!, options.File!, options.To, false, options.Again);
+                "show" => () => TeamsPost.Commands.Show(session, options.Target!, options.Id, options.Last),
+                "post" when !options.Yes && options.Chat is not null =>
+                    () => TeamsPost.Commands.PostToChat(session, options.Chat, options.File!, attach, false, options.Again),
+                "post" when !options.Yes => () => TeamsPost.Commands.Post(session, options.Target!, options.File!, false, options.Again),
+                "edit" when !options.Yes => () => TeamsPost.Commands.Edit(session, options.File!, false, options.Target, options.Id),
+                "unanswered" => () => TeamsPost.Commands.Unanswered(session, options.Hours, options.Json),
+                "reply" when !options.Yes =>
+                    () => TeamsPost.Commands.Reply(session, options.Chat!, options.File!, options.To, false, options.Again),
+                _ => null,
+            };
+            if (read is not null)
+            {
+                var settle = host.SettleWith ?? new SettleOptions();
+                // Said on the console too, so a read held just after logging on isn't a silent wait.
+                return Settle.Run(read, line =>
+                {
+                    log(line);
+                    host.Err.WriteLine(line);
+                }, new SettleOptions
+                {
+                    Settling = settle.Settling,
+                    Window = settle.Window,
+                    FirstRetry = settle.FirstRetry,
+                    RetryEvery = settle.RetryEvery,
+                    Classify = settle.Classify,
+                    Delay = settle.Delay,
+                    What = options.Command,
+                });
             }
             // A post or an edit for real: one at a time, so two runs can't both decide a file hasn't been posted yet.
             using (host.RunLock($"teams-post-run-{Locks.Key(config.StateFile)}", 120)
@@ -225,12 +249,14 @@ public static class Cli
         }
         catch (Exception error) when (error is UsageException or SignInNeededException)
         {
-            host.Err.WriteLine(error.Message);
+            host.Err.WriteLine(error.Message + Settle.Note(error));
             return 2;
         }
         catch (Exception error)
         {
-            host.Err.WriteLine($"{error.GetType().Name}: {error.Message}");
+            // FailureText names where an access denied came from when the message doesn't; the note says when a
+            // failure was retried first, just after a wake (0.7.0).
+            host.Err.WriteLine($"{FailureText.Line(error)}{Settle.Note(error)}");
             return 1;
         }
     }

@@ -6,6 +6,14 @@ using M365Graph;
 
 namespace TeamsPost.Tests;
 
+/// <summary>The machine's last wake, as the tests want it; no logon.</summary>
+public sealed class FakeWakes(DateTime? wakeUtc) : WinBackground.IWakeSource
+{
+    public DateTime? LastWakeUtc() => wakeUtc;
+
+    public DateTime? LogonUtc() => null;
+}
+
 /// <summary>A fake Teams behind a fake HTTP handler, so the real GraphClient (and its retry policy for writes) is
 /// what's tested. It keeps each chat's messages, answers POST, PATCH and GET as Graph does, and can be told to lose
 /// an answer, fail with a status, or store a message differently from how it was sent.</summary>
@@ -432,8 +440,17 @@ public sealed class Env : IDisposable
             Wait = Waits.Add,
             RunLock = (_, _) => new Nothing(),
             FilesPermission = _ => null,
+            SettleWith = Quiet,
         });
     }
+
+    /// <summary>No wake or logon known: a failure is never held, whatever the machine running the tests did a
+    /// moment ago (a CI runner has often only just logged on).</summary>
+    public static readonly WinBackground.SettleOptions Quiet = new()
+    {
+        Settling = new WinBackground.Settling(new FakeWakes(null), cacheFor: TimeSpan.Zero),
+        Delay = (_, _) => throw new InvalidOperationException("a test waited for real"),
+    };
 
     public List<PostRecord> Records => new PostStore(Combine("posts.json")).Load();
 

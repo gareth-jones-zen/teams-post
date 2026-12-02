@@ -114,7 +114,8 @@ public sealed class PostStore(string path)
                 array.WriteTo(writer);
             stream.WriteByte((byte)'\n');
         }
-        File.Move(temp, Path, overwrite: true);
+        // Retried while another program (antivirus, OneDrive, the indexer) has it open, and named if it still can't.
+        WinBackground.AtomicFile.Replace(temp, Path, "teams-post's record of posts");
     }
 
     public void Add(PostRecord record)

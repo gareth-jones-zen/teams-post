@@ -92,6 +92,7 @@ state_file = "..."                  # optional; default %LOCALAPPDATA%\teams-pos
 log_file = "..."                    # optional; default %LOCALAPPDATA%\teams-post\teams-post.log
 draft_marker = "[DRAFT]"            # a file containing this is refused ("" for no check)
 strip_frontmatter = true            # a leading --- YAML --- block is ignored
+settle_minutes = 5                  # optional, usually in the base: see below
 
 [target.marketing]
 chat = "19:...@thread.v2"
@@ -116,6 +117,14 @@ Paths may use `~` and `%VARIABLES%`; a relative path is relative to the settings
 **The file is read strictly:** an unknown setting, a target with no chat, a `mention` other than
 `"everyone"`, a value of the wrong type or a key given twice is an error that names the setting,
 not something silently ignored.
+
+**`settle_minutes`** (0 to 60, default 5; 0 turns it off): for that long after the laptop wakes or you log on, a
+read (`show`, `unanswered`, and every preview without `--yes`) that fails on the network, the sign-in or a file
+another program has open is tried again after 15 seconds, then every 30 seconds, with a `settle:` line on the console
+and in the log; once the window has passed, a failure is reported as usual, with "(also failing since 08:44, just
+after waking)". **A post, edit or reply with `--yes` is never retried**: one that failed part-way may already have
+uploaded or sent. The record of posts is replaced in one step, retried while antivirus or OneDrive has it open, and
+named if it still can't be.
 
 **Channels are planned.** A target can already be written as
 `channel = { team = "<team id>", channel = "<channel id>" }`, but posting to it says it isn't
