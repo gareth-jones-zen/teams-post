@@ -344,7 +344,8 @@ That's exactly how Teams stores an @Everyone typed by hand, so everyone in the c
   of that file reads the message first, and if it already reads as the file, records the edit as
   done and sends nothing. A 4xx is a refusal: nothing changed and nothing is recorded. Reads are
   retried after a 429, a 5xx or a dropped connection (three tries in all), honouring Graph's `Retry-After` up to a
-  minute a try.
+  minute a try. From 0.8.1 the tools share a cap of three Outlook requests in flight at once (background-tools-lib's);
+  teams-post calls only chats and OneDrive, which aren't Outlook's, so it's never held by it.
 - **Every post, reply and edit is read back.** The message must have the same number of list items
   and paragraphs as was sent, the @Everyone mention when one was sent, a reply's quote when it
   quoted a message, and every attached file; otherwise it says what differs
