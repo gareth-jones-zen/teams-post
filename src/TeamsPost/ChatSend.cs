@@ -156,6 +156,7 @@ public static partial class Commands
         }
 
         var uploaded = new List<DriveFile>();
+        var gone = new List<ChatMember>();   // members whose account Graph can't find: skipped for every file
         if (attach is not null)
         {
             chat.RequireFiles();   // FilesConsentException (exit 3) before anything is uploaded
@@ -180,12 +181,7 @@ public static partial class Commands
                     {
                         try
                         {
-                            var unshared = chat.Share(done.ItemId, others);
-                            if (unshared.Count > 0)
-                            {
-                                session.Log($"{verb} {chatId}: {name} not shared with {unshared.Count} member(s)");
-                                failure = $"{name} couldn't be shared with {string.Join(", ", unshared)}, so they couldn't open it.";
-                            }
+                            failure = ShareFile(session, chat, $"{verb} {chatId}", done, others, gone);
                         }
                         catch (Exception error) when (error is GraphRefusedException or DeliveryUnknownException)
                         {
@@ -209,7 +205,9 @@ public static partial class Commands
                     return 1;
                 }
                 uploaded.Add(done!);
-                output.WriteLine($"Uploaded {done!.Name} and shared it with {others.Count} {(others.Count == 1 ? "person" : "people")}.");
+                var shared = others.Count - gone.Count;
+                output.WriteLine($"Uploaded {done!.Name} and shared it with {shared} {(shared == 1 ? "person" : "people")}"
+                                 + (gone.Count == 0 ? "." : $"; not shared with: {NotFound(gone)}."));
             }
         }
 
@@ -253,9 +251,91 @@ public static partial class Commands
         }
         session.Store.Add(Record(posted.Id, posted.Created, "posted"));
         session.Log($"{(verb == "reply" ? "replied in" : "posted in")} {chatId} {posted.Id} from {full}"
-                    + (uploaded.Count == 0 ? "" : $", {string.Join(", ", uploaded.Select(f => f.Name))} attached"));
+                    + (uploaded.Count == 0 ? "" : $", {string.Join(", ", uploaded.Select(f => f.Name))} attached")
+                    + (gone.Count == 0 ? "" : $", not shared with: {NotFound(gone)}"));
         output.WriteLine($"Sent {posted.Id} at {posted.Created ?? postedAt}.");
         return ReadBack(session, chat, chatId, chatId, posted.Id, sent, Mention.None, toId, uploaded);
+    }
+
+    /// <summary>Graph's error code for an invite naming someone it can't resolve: their account is gone (a leaver still
+    /// listed in the chat) or disabled. It refuses the whole invite with it (400), or that person in a 207.</summary>
+    public const string NoResolvedUsers = "noResolvedUsers";
+
+    private static bool Unresolved(string? code) => string.Equals(code, NoResolvedUsers, StringComparison.OrdinalIgnoreCase);
+
+    private static string Who(ChatMember person) => person.Name ?? person.Email ?? person.UserId ?? "?";
+
+    private static string NotFound(IEnumerable<ChatMember> people) => string.Join(", ", people.Select(p => $"{Who(p)} (account not found)"));
+
+    /// <summary>Shares one uploaded file with the chat's other members by name, leaving out anyone whose account Graph
+    /// can't find (they couldn't open it anyway; 2 Dec 2026, a leaver in a meeting chat failed the whole invite with
+    /// 400 noResolvedUsers). When the invite is refused with noResolvedUsers, or a 207 gives it for some people, it's
+    /// sent again one person at a time (by email, then by user id, since an address may not resolve where the account
+    /// does); anyone still refused with it is added to gone, logged, and left out of the later files' invites too.
+    /// Returns null when everyone else has the file; otherwise why it stopped: a refusal of any other kind, or every
+    /// remaining member unresolvable. Any other refusal of the whole invite, or an answer that never came, is thrown.</summary>
+    private static string? ShareFile(Session session, TeamsChat chat, string what, DriveFile file, IReadOnlyList<ChatMember> others,
+        List<ChatMember> gone)
+    {
+        var people = others.Where(m => !gone.Contains(m)).ToList();
+        List<ChatMember> oneByOne;
+        try
+        {
+            var refused = chat.Share(file.ItemId, people);
+            if (refused.Count == 0)
+                return null;
+            if (refused.Where(r => !Unresolved(r.Code)).Select(r => Who(r.Person)).ToList() is { Count: > 0 } other)
+            {
+                session.Log($"{what}: {file.Name} not shared with {other.Count} member(s)");
+                return $"{file.Name} couldn't be shared with {string.Join(", ", other)}, so they couldn't open it.";
+            }
+            oneByOne = refused.Select(r => r.Person).ToList();
+            session.Log($"{what}: {file.Name}: no account found for {oneByOne.Count} member(s) ({NoResolvedUsers}); sharing with each of them in turn");
+        }
+        catch (GraphRefusedException error) when (Unresolved(error.Code))
+        {
+            oneByOne = people;
+            session.Log($"{what}: sharing {file.Name} refused ({error.Status} {error.Code}): someone's account wasn't found; sharing with each member in turn");
+        }
+
+        var unresolved = new List<ChatMember>();
+        foreach (var person in oneByOne)
+        {
+            var code = ShareOne(chat, file, person, byId: false);
+            if (Unresolved(code) && person.Email is not null && person.UserId is not null)
+                code = ShareOne(chat, file, person, byId: true);
+            if (code is null)
+                continue;
+            if (!Unresolved(code))
+            {
+                session.Log($"{what}: {file.Name} not shared with {Who(person)} ({code})");
+                return $"{file.Name} couldn't be shared with {Who(person)}, so they couldn't open it.";
+            }
+            unresolved.Add(person);
+        }
+        if (unresolved.Count == people.Count)
+        {
+            session.Log($"{what}: {file.Name} not shared with anyone: no account found for {string.Join(", ", people.Select(Who))}");
+            return $"{file.Name} couldn't be shared with anyone in the chat: no account was found for {string.Join(", ", people.Select(Who))}.";
+        }
+        foreach (var person in unresolved)
+            session.Log($"{what}: {file.Name} not shared with {Who(person)} (account not found: {NoResolvedUsers}), left out");
+        gone.AddRange(unresolved);
+        return null;
+    }
+
+    /// <summary>An invite of one person: null when it worked, else Graph's code for them ("(none)" when it gave none). A
+    /// refusal other than noResolvedUsers, or an answer that never came, is thrown.</summary>
+    private static string? ShareOne(TeamsChat chat, DriveFile file, ChatMember person, bool byId)
+    {
+        try
+        {
+            return chat.Share(file.ItemId, [person], byId) is [var refused, ..] ? refused.Code ?? "(none)" : null;
+        }
+        catch (GraphRefusedException error) when (Unresolved(error.Code))
+        {
+            return error.Code;
+        }
     }
 
     /// <summary>Every file to attach, read and checked before anything is uploaded: at most MaxAttachments, each one

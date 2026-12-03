@@ -85,11 +85,19 @@ public sealed record DriveFile(string ItemId, string Name, string AttachmentId, 
 /// for an admin's approval). Nothing was uploaded or sent.</summary>
 public sealed class FilesConsentException(string message, Exception? inner = null) : Exception(message, inner);
 
-/// <summary>Graph answered a request with a refusal (4xx): nothing was changed.</summary>
-public sealed class GraphRefusedException(int status, string message) : Exception(message)
+/// <summary>Graph answered a request with a refusal (4xx): nothing was changed. A throttle (429) isn't one: a read
+/// throttled past Graph's tries stays M365Graph's GraphRequestException, which WinBackground's Settle holds just after
+/// a wake.</summary>
+public sealed class GraphRefusedException(int status, string message, string? code = null) : Exception(message)
 {
     public int Status { get; } = status;
+
+    /// <summary>Graph's error code ("noResolvedUsers", "accessDenied"), when the answer gave one.</summary>
+    public string? Code { get; } = code;
 }
+
+/// <summary>Someone the invite didn't give the file to, with Graph's error code for them (null when it gave none).</summary>
+public sealed record ShareRefusal(ChatMember Person, string? Code);
 
 /// <summary>A post or an edit was sent, but whether it was applied isn't known (no answer, or a 5xx). It is never
 /// sent again; reading the chat tells the truth.</summary>
@@ -244,12 +252,15 @@ public sealed partial class TeamsChat(GraphClient graph)
 
     /// <summary>Shares the file with these people by name, read-only and without an email (driveItem invite:
     /// requireSignIn, sendInvitation false, roles read): never a link that anyone, or the whole organisation, can open.
-    /// Sent once, as every write is. Returns who it couldn't be shared with (a 207 says per person); empty if everyone.</summary>
-    public IReadOnlyList<string> Share(string itemId, IReadOnlyList<ChatMember> people)
+    /// Sent once, as every write is. Each person by their email address, or their user id when they have none (byId:
+    /// by user id whenever they have one). Returns who it couldn't be shared with and why (a 207 says per person);
+    /// empty if everyone. A refusal of the whole invite (Graph's 400 noResolvedUsers when someone's account is gone,
+    /// say) is a GraphRefusedException with Graph's code.</summary>
+    public IReadOnlyList<ShareRefusal> Share(string itemId, IReadOnlyList<ChatMember> people, bool byId = false)
     {
         var recipients = new JsonArray();
         foreach (var person in people)
-            recipients.Add((JsonNode)(person.Email is { } email
+            recipients.Add((JsonNode)(person.Email is { } email && !(byId && person.UserId is not null)
                 ? new JsonObject { ["email"] = email }
                 : new JsonObject { ["objectId"] = person.UserId }));
         var payload = new JsonObject
@@ -261,27 +272,41 @@ public sealed partial class TeamsChat(GraphClient graph)
         };
         var reply = Write(HttpMethod.Post, $"/me/drive/items/{itemId}/invite", payload, FileScopes);
         var granted = reply?["value"] as JsonArray ?? [];
-        var failed = new List<string>();
+        var failed = new List<ShareRefusal>();
         for (var i = 0; i < people.Count; i++)
         {
             var permission = i < granted.Count ? granted[i] : null;
             if (permission is null || permission["error"] is JsonObject)
-                failed.Add(people[i].Name ?? people[i].Email ?? people[i].UserId ?? "?");
+                failed.Add(new ShareRefusal(people[i], (string?)permission?["error"]?["code"]));
         }
         return failed;
     }
 
     /// <summary>A read: retried by M365Graph after a 429, a 5xx or a dropped connection; a 4xx is a
-    /// GraphRefusedException.</summary>
+    /// GraphRefusedException, except a throttle that outlasted the tries, which is left as Graph's (Throttled, so held
+    /// just after a wake).</summary>
     private JsonObject Read(string url, string[] scopes)
     {
         try
         {
             return Graph.GetAsync(url, scopes).GetAwaiter().GetResult();
         }
-        catch (GraphRequestException error) when ((int)error.Status is >= 400 and < 500)
+        catch (GraphRequestException error) when ((int)error.Status is >= 400 and < 500 && !error.Throttled)
         {
-            throw new GraphRefusedException((int)error.Status, error.Message);
+            throw new GraphRefusedException((int)error.Status, error.Message, error.Code);
+        }
+    }
+
+    /// <summary>Graph's error code in a reply's body ({"error":{"code":...}}), or null.</summary>
+    private static string? ErrorCode(byte[] body)
+    {
+        try
+        {
+            return body.Length == 0 ? null : (string?)JsonNode.Parse(body)?["error"]?["code"];
+        }
+        catch (Exception error) when (error is JsonException or InvalidOperationException)
+        {
+            return null;
         }
     }
 
@@ -306,7 +331,7 @@ public sealed partial class TeamsChat(GraphClient graph)
         if (status >= 500)
             throw new DeliveryUnknownException($"Teams said {status} to {method.Method} {url}: {detail} (not sent again: it may have been applied)");
         if (!reply.IsSuccess)
-            throw new GraphRefusedException(status, $"Teams refused {method.Method} {url} ({status}): {detail}");
+            throw new GraphRefusedException(status, $"Teams refused {method.Method} {url} ({status}): {detail}", ErrorCode(reply.Body));
         if (reply.Body.Length == 0)
             return null;
         try

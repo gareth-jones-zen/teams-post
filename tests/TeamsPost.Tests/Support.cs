@@ -48,6 +48,9 @@ public sealed partial class FakeTeams : HttpMessageHandler
     /// <summary>The next GET gets this status (Graph having a bad moment), and nothing is read.</summary>
     public HttpStatusCode? FailNextRead { get; set; }
 
+    /// <summary>The next this many GETs of a chat's messages are throttled (429 with a Retry-After).</summary>
+    public int ThrottleReads { get; set; }
+
     /// <summary>The next write gets this status, and isn't applied.</summary>
     public HttpStatusCode? FailNextWrite { get; set; }
 
@@ -225,6 +228,13 @@ public sealed partial class FakeTeams : HttpMessageHandler
 
         if (request.Method == HttpMethod.Get)
         {
+            if (ThrottleReads > 0)
+            {
+                ThrottleReads--;
+                var throttled = Json(HttpStatusCode.TooManyRequests, new JsonObject { ["error"] = new JsonObject { ["code"] = "TooManyRequests", ["message"] = "throttled (fake)" } });
+                throttled.Headers.RetryAfter = new System.Net.Http.Headers.RetryConditionHeaderValue(TimeSpan.FromSeconds(1));
+                return throttled;
+            }
             if (FailNextRead is { } failRead)
             {
                 FailNextRead = null;
@@ -308,6 +318,18 @@ public sealed partial class FakeTeams : HttpMessageHandler
     /// <summary>Emails the invite gives an error for (a 207).</summary>
     public HashSet<string> ShareFails { get; } = [];
 
+    /// <summary>Emails or user ids Graph can't resolve (an account that's gone): an invite naming any of them is refused
+    /// whole with 400 noResolvedUsers, or (UnresolvableAs207) answered 207 with that error for each of them.</summary>
+    public HashSet<string> Unresolvable { get; } = [];
+
+    public bool UnresolvableAs207 { get; set; }
+
+    /// <summary>Every invite is refused with this status and error code.</summary>
+    public (HttpStatusCode Status, string Code)? InviteRefusal { get; set; }
+
+    /// <summary>Who each file was actually shared with: its item id and the recipient's email or user id.</summary>
+    public List<(string Item, string Who)> Shared { get; } = [];
+
     /// <summary>Called as each invite arrives, before it's answered (to change ShareFails part-way through).</summary>
     public Action? BeforeInvite { get; set; }
 
@@ -360,18 +382,34 @@ public sealed partial class FakeTeams : HttpMessageHandler
             BeforeInvite?.Invoke();
             var invite = JsonNode.Parse(body!)!;
             Invites.Add((itemId, invite));
+            if (InviteRefusal is { } refusal)
+                return Json(refusal.Status, new JsonObject { ["error"] = new JsonObject { ["code"] = refusal.Code, ["message"] = "refused (fake)" } });
+            var keys = invite["recipients"]!.AsArray().Select(r => (string?)r!["email"] ?? (string?)r!["objectId"] ?? "").ToList();
+            // Graph refuses the whole invite when it can't resolve anyone in it, as it did on 2 Dec 2026
+            if (!UnresolvableAs207 && keys.Any(Unresolvable.Contains))
+                return Json(HttpStatusCode.BadRequest, new JsonObject
+                {
+                    ["error"] = new JsonObject
+                    {
+                        ["code"] = "noResolvedUsers",
+                        ["message"] = "Exception of type 'Microsoft.Vroom.Exceptions.NoResolvedUsersVroomException' was thrown.",
+                    },
+                });
             var value = new JsonArray();
             var partial = false;
-            foreach (var recipient in invite["recipients"]!.AsArray())
+            foreach (var key in keys)
             {
-                var email = (string?)recipient!["email"];
                 var permission = new JsonObject { ["id"] = $"perm-{value.Count}", ["roles"] = new JsonArray("read"),
-                    ["invitation"] = new JsonObject { ["email"] = email, ["signInRequired"] = true } };
-                if (email is not null && ShareFails.Contains(email))
+                    ["invitation"] = new JsonObject { ["email"] = key, ["signInRequired"] = true } };
+                if (ShareFails.Contains(key) || Unresolvable.Contains(key))
                 {
-                    permission["error"] = new JsonObject { ["code"] = "notAllowed", ["message"] = "not allowed (fake)" };
+                    permission["error"] = Unresolvable.Contains(key)
+                        ? new JsonObject { ["code"] = "noResolvedUsers", ["message"] = "no resolved users (fake)" }
+                        : new JsonObject { ["code"] = "notAllowed", ["message"] = "not allowed (fake)" };
                     partial = true;
                 }
+                else
+                    Shared.Add((itemId, key));
                 value.Add((JsonNode)permission);
             }
             return Json(partial ? HttpStatusCode.MultiStatus : HttpStatusCode.OK, new JsonObject { ["value"] = value });

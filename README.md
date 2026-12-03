@@ -119,8 +119,8 @@ Paths may use `~` and `%VARIABLES%`; a relative path is relative to the settings
 not something silently ignored.
 
 **`settle_minutes`** (0 to 60, default 5; 0 turns it off): for that long after the laptop wakes or you log on, a
-read (`show`, `unanswered`, and every preview without `--yes`) that fails on the network, the sign-in or a file
-another program has open is tried again after 15 seconds, then every 30 seconds, with a `settle:` line on the console
+read (`show`, `unanswered`, and every preview without `--yes`) that fails on the network, the sign-in, a file
+another program has open or Graph throttling (a 429 that outlasted Graph's own tries; 0.8.0) is tried again after 15 seconds, then every 30 seconds, with a `settle:` line on the console
 and in the log; once the window has passed, a failure is reported as usual, with "(also failing since 08:44, just
 after waking)". **A post, edit or reply with `--yes` is never retried**: one that failed part-way may already have
 uploaded or sent. The record of posts is replaced in one step, retried while antivirus or OneDrive has it open, and
@@ -251,7 +251,14 @@ Each file, in order, is:
 2. **Shared with the chat's members by name**: a driveItem invite to each of them (their email address, or their user
    id), read-only, sign-in required and no email sent. **Never a link** that anyone, or everyone in the organisation,
    could open. Teams' own app shares a chat file with the members by itself; through Graph it has to be done
-   explicitly, or they'd see the file and get "access denied".
+   explicitly, or they'd see the file and get "access denied". **A member whose account is gone or disabled** (a
+   leaver still listed in the chat) **is left out**, since they couldn't open it anyway (0.8.0): Graph refuses the
+   whole invite with 400 `noResolvedUsers` (or gives that error for them in a 207), so the invite is sent again one
+   person at a time (by email, then by user id, as an address may not resolve where the account does), and anyone
+   still refused with `noResolvedUsers` is skipped, named on the console and in the log ("Uploaded transcript.md and
+   shared it with 14 people; not shared with: Lee Leaver (account not found)."), and left out of the later files'
+   invites. teams-post can't tell beforehand from the chat's member record whether an account has gone (looking each
+   person up would need a directory permission it doesn't ask for), so the preview lists everyone as before.
 
 Then **one message is posted with a `reference` attachment for each file**, as Microsoft's "send a message with a
 file attachment" example has it: the body ends with an `<attachment id="<GUID from the file's eTag>"></attachment>`
@@ -269,9 +276,11 @@ and it's **read back:** every file must be on the message, or it says which aren
   OneDrive takes. One that isn't stops the run with nothing uploaded or sent.
 - **Someone outside your organisation** (a member whose home tenant isn't yours, or with no user id) is refused, in the
   preview too, unless `--external`, which goes for all the files.
-- **Nothing is posted unless everyone has every file**: if an upload or a share fails, or a share fails for anyone
-  (Graph's 207), it stops before the message is sent, and says which files are already in your OneDrive (and which of
-  those are shared). Running it again uploads and shares them all again, replacing them.
+- **Nothing is posted unless everyone who can open it has every file**: if an upload or a share fails, or a share
+  fails for anyone for any reason but an account that's gone (Graph's 207, or any other refusal of the invite), it
+  stops before the message is sent, and says which files are already in your OneDrive (and which of those are shared).
+  So does an invite in which no one resolves ("couldn't be shared with anyone in the chat: no account was found for
+  ..."). Running it again uploads and shares them all again, replacing them.
 - **A post with files isn't edited** by teams-post (`edit` says so): an edit replaces the body, which would take the
   files off the message. Edit it in Teams.
 
@@ -334,7 +343,8 @@ That's exactly how Teams stores an @Everyone typed by hand, so everyone in the c
   SHA-256 of what was sent) and `show <target> <id>` tells you whether it landed; the next `edit`
   of that file reads the message first, and if it already reads as the file, records the edit as
   done and sends nothing. A 4xx is a refusal: nothing changed and nothing is recorded. Reads are
-  retried after a 429, a 5xx or a dropped connection (three tries in all).
+  retried after a 429, a 5xx or a dropped connection (three tries in all), honouring Graph's `Retry-After` up to a
+  minute a try.
 - **Every post, reply and edit is read back.** The message must have the same number of list items
   and paragraphs as was sent, the @Everyone mention when one was sent, a reply's quote when it
   quoted a message, and every attached file; otherwise it says what differs
@@ -354,6 +364,6 @@ dotnet publish src/TeamsPost.Console -c Release -r win-x64 -o out
 ```
 
 The tests run the real Graph client against a fake Teams (and OneDrive) behind a fake HTTP handler, which can lose
-an answer, fail a write, refuse Files.ReadWrite, refuse an upload, fail a share for someone, or store a message differently from how it
-was sent. Nothing is ever posted, uploaded or shared for real. A tag `v*` builds and
+an answer, fail a write, refuse Files.ReadWrite, refuse an upload, fail a share for someone, not resolve someone whose
+account is gone, throttle a read, or store a message differently from how it was sent. Nothing is ever posted, uploaded or shared for real. A tag `v*` builds and
 publishes a release.

@@ -101,6 +101,33 @@ public class SettleTests
     }
 
     [Fact]
+    public void A_read_throttled_past_Graphs_tries_just_after_a_wake_is_held_and_works()
+    {
+        // background-tools-lib e359e59: a 429 that outlasts Graph's tries is a passing failure, held just after a wake
+        using var env = new Env();
+        env.Teams.AddChat(Env.Marketing);
+        env.Teams.ThrottleReads = 3;   // all three of Graph's tries on the first go
+        var (exit, err, waits) = Run(env, TimeSpan.FromSeconds(30), FailingFirst(env, 0, () => new InvalidOperationException()), "show", "marketing");
+        Assert.Equal(0, exit);
+        Assert.Equal([TimeSpan.FromSeconds(15)], waits);
+        Assert.Contains("settle: held, not notified: show failed", err);
+        Assert.Contains("(throttled:", err);
+        Assert.Contains("settle: show worked on try 2", err);
+    }
+
+    [Fact]
+    public void A_read_throttled_past_the_window_fails_with_Graphs_answer()
+    {
+        using var env = new Env();
+        env.Teams.AddChat(Env.Marketing);
+        env.Teams.ThrottleReads = 3;
+        var (exit, err, waits) = Run(env, TimeSpan.FromMinutes(20), FailingFirst(env, 0, () => new InvalidOperationException()), "show", "marketing");
+        Assert.Equal(1, exit);
+        Assert.Empty(waits);
+        Assert.Contains("GraphRequestException: Graph 429 TooManyRequests", err);
+    }
+
+    [Fact]
     public void Settle_minutes_is_a_known_setting()
     {
         using var env = new Env("settle_minutes = 0\n" + Env.Settings);

@@ -406,6 +406,131 @@ public class ChatPostTests
         Assert.Equal(["transcript.md"], Assert.Single(env.Records).AttachmentNames);
     }
 
+    // ---------------------------------------------------------------- a member whose account is gone (2 Dec 2026)
+
+    private static readonly (string Id, string Name) Leaver = ("user-lee", "Lee Leaver");
+
+    /// <summary>The review chat with a leaver in it, whose account Graph no longer resolves by email or by id.</summary>
+    private static Env SceneWithLeaver()
+    {
+        var env = Scene();
+        env.Teams.Chats[Chat].Members.Add(Leaver);
+        env.Teams.Unresolvable.UnionWith([FakeTeams.EmailOf(Leaver.Name), Leaver.Id]);
+        return env;
+    }
+
+    private static string Log(Env env) => File.ReadAllText(env.Combine("teams-post.log"));
+
+    private static List<string> SharedWith(Env env, string item) =>
+        env.Teams.Shared.Where(s => s.Item == item).Select(s => s.Who).ToList();
+
+    [Fact]
+    public void A_member_whose_account_is_gone_is_left_out_named_and_the_post_goes_ahead()
+    {
+        using var env = SceneWithLeaver();
+
+        // the preview can't tell (the chat's member record looks like anyone else's), so it lists them as today
+        Assert.Equal(0, env.Run("post", "--chat", Chat, env.MessageFile, "--attach", env.Combine("transcript.md")));
+        Assert.Contains("read-only, with 3 by name: Alex Example, Sam Sample, Lee Leaver.", env.Out.ToString());
+        Assert.Equal(0, env.Teams.Writes);
+
+        Assert.Equal(0, env.Run("post", "--chat", Chat, env.MessageFile, "--attach", env.Combine("transcript.md"), "--yes"));
+        var output = env.Out.ToString();
+        Assert.Contains("Uploaded transcript.md and shared it with 2 people; not shared with: Lee Leaver (account not found).", output);
+        Assert.Contains("Read back OK.", output);
+        Assert.Single(env.Teams.Messages);
+        Assert.Equal(["alex.example@example.com", "sam.sample@example.com"], SharedWith(env, "item-1"));
+
+        // the whole invite refused (400 noResolvedUsers), then each member in turn, the leaver by email and then by id
+        Assert.Equal([["alex.example@example.com", "sam.sample@example.com", "lee.leaver@example.com"],
+                ["alex.example@example.com"], ["sam.sample@example.com"], ["lee.leaver@example.com"], ["user-lee"]],
+            env.Teams.Invites.Select(i => i.Body["recipients"]!.AsArray().Select(r => (string?)r!["email"] ?? (string?)r!["objectId"]).ToList()).ToList());
+
+        var log = Log(env);
+        Assert.Contains("sharing transcript.md refused (400 noResolvedUsers): someone's account wasn't found; sharing with each member in turn", log);
+        Assert.Contains("transcript.md not shared with Lee Leaver (account not found: noResolvedUsers), left out", log);
+        Assert.Contains("transcript.md attached, not shared with: Lee Leaver (account not found)", log);
+        Assert.Equal("posted", Assert.Single(env.Records).Status);
+    }
+
+    [Fact]
+    public void A_member_found_gone_on_the_first_file_is_left_out_of_the_next_files_invites()
+    {
+        using var env = SceneWithLeaver();
+        Assert.Equal(0, env.Run(["post", "--chat", Chat, env.MessageFile, .. AttachArgs(Files(env, "a.pdf", "b.md")), "--yes"]));
+        var output = env.Out.ToString();
+        Assert.Contains("Uploaded a.pdf and shared it with 2 people; not shared with: Lee Leaver (account not found).", output);
+        Assert.Contains("Uploaded b.md and shared it with 2 people; not shared with: Lee Leaver (account not found).", output);
+        // b.md: one invite, to the two who resolve
+        var second = Assert.Single(env.Teams.Invites, i => i.Item == "item-2");
+        Assert.Equal(2, second.Body["recipients"]!.AsArray().Count);
+        Assert.Equal(["alex.example@example.com", "sam.sample@example.com"], SharedWith(env, "item-2"));
+        Assert.Single(env.Teams.Messages);
+    }
+
+    [Fact]
+    public void A_207_saying_noResolvedUsers_for_someone_leaves_just_them_out()
+    {
+        using var env = SceneWithLeaver();
+        env.Teams.UnresolvableAs207 = true;
+        Assert.Equal(0, env.Run("post", "--chat", Chat, env.MessageFile, "--attach", env.Combine("transcript.md"), "--yes"));
+        Assert.Contains("shared it with 2 people; not shared with: Lee Leaver (account not found).", env.Out.ToString());
+        Assert.Equal(3, env.Teams.Invites.Count);   // everyone, then the leaver by email and by id
+        Assert.Equal(["alex.example@example.com", "sam.sample@example.com"], SharedWith(env, "item-1"));
+        Assert.Single(env.Teams.Messages);
+    }
+
+    [Fact]
+    public void An_address_that_doesnt_resolve_for_an_account_that_does_is_shared_by_user_id()
+    {
+        using var env = Scene();
+        env.Teams.Unresolvable.Add("sam.sample@example.com");
+        Assert.Equal(0, env.Run("post", "--chat", Chat, env.MessageFile, "--attach", env.Combine("transcript.md"), "--yes"));
+        Assert.Contains("Uploaded transcript.md and shared it with 2 people.", env.Out.ToString());
+        Assert.DoesNotContain("account not found", env.Out.ToString());
+        Assert.Equal(["alex.example@example.com", "user-sam"], SharedWith(env, "item-1"));
+        Assert.Single(env.Teams.Messages);
+    }
+
+    [Fact]
+    public void When_no_member_resolves_nothing_is_posted()
+    {
+        using var env = Scene();
+        env.Teams.Unresolvable.UnionWith(["alex.example@example.com", "user-alex", "sam.sample@example.com", "user-sam"]);
+        Assert.Equal(1, env.Run("post", "--chat", Chat, env.MessageFile, "--attach", env.Combine("transcript.md"), "--yes"));
+        var output = env.Out.ToString();
+        Assert.Contains("Not sent: transcript.md couldn't be shared with anyone in the chat: no account was found for Alex Example, Sam Sample.", output);
+        Assert.Contains("Nothing was posted. Already uploaded to your OneDrive (Microsoft Teams Chat Files): transcript.md, not shared.", output);
+        Assert.Empty(env.Teams.Messages);
+        Assert.Empty(env.Records);
+        Assert.Empty(env.Teams.Shared);
+    }
+
+    [Fact]
+    public void Another_refusal_of_the_invite_stops_as_before()
+    {
+        using var env = SceneWithLeaver();
+        env.Teams.InviteRefusal = (System.Net.HttpStatusCode.BadRequest, "invalidRequest");
+        Assert.Equal(1, env.Run("post", "--chat", Chat, env.MessageFile, "--attach", env.Combine("transcript.md"), "--yes"));
+        var output = env.Out.ToString();
+        Assert.Contains("Not sent: sharing transcript.md with the chat's members failed: Teams refused POST /me/drive/items/item-1/invite (400)", output);
+        Assert.Contains("Nothing was posted. Already uploaded to your OneDrive (Microsoft Teams Chat Files): transcript.md, not shared.", output);
+        Assert.Single(env.Teams.Invites);   // not tried one by one
+        Assert.Empty(env.Teams.Messages);
+        Assert.Empty(env.Records);
+    }
+
+    [Fact]
+    public void Another_refusal_for_one_person_while_sharing_one_by_one_stops()
+    {
+        using var env = SceneWithLeaver();
+        env.Teams.ShareFails.Add("sam.sample@example.com");
+        Assert.Equal(1, env.Run("post", "--chat", Chat, env.MessageFile, "--attach", env.Combine("transcript.md"), "--yes"));
+        Assert.Contains("Not sent: transcript.md couldn't be shared with Sam Sample, so they couldn't open it.", env.Out.ToString());
+        Assert.Empty(env.Teams.Messages);
+        Assert.Empty(env.Records);
+    }
+
     [Fact]
     public void A_post_without_files_records_no_attachments()
     {
