@@ -88,16 +88,19 @@ public sealed class FilesConsentException(string message, Exception? inner = nul
 /// <summary>Graph answered a request with a refusal (4xx): nothing was changed. A throttle (429) isn't one: a read
 /// throttled past Graph's tries stays M365Graph's GraphRequestException, which WinBackground's Settle holds just after
 /// a wake.</summary>
-public sealed class GraphRefusedException(int status, string message, string? code = null) : Exception(message)
+public sealed class GraphRefusedException(int status, string message, string? code = null, bool unresolved = false) : Exception(message)
 {
     public int Status { get; } = status;
 
     /// <summary>Graph's error code ("noResolvedUsers", "accessDenied"), when the answer gave one.</summary>
     public string? Code { get; } = code;
+
+    /// <summary>Whether it says someone named couldn't be resolved (an account gone): TeamsChat.UsersUnresolved.</summary>
+    public bool Unresolved { get; } = unresolved;
 }
 
 /// <summary>Someone the invite didn't give the file to, with Graph's error code for them (null when it gave none).</summary>
-public sealed record ShareRefusal(ChatMember Person, string? Code);
+public sealed record ShareRefusal(ChatMember Person, string? Code, bool Unresolved = false);
 
 /// <summary>A post or an edit was sent, but whether it was applied isn't known (no answer, or a 5xx). It is never
 /// sent again; reading the chat tells the truth.</summary>
@@ -277,7 +280,10 @@ public sealed partial class TeamsChat(GraphClient graph)
         {
             var permission = i < granted.Count ? granted[i] : null;
             if (permission is null || permission["error"] is JsonObject)
-                failed.Add(new ShareRefusal(people[i], (string?)permission?["error"]?["code"]));
+            {
+                var code = (string?)permission?["error"]?["code"];
+                failed.Add(new ShareRefusal(people[i], code, UsersUnresolved(code, (string?)permission?["error"]?["message"])));
+            }
         }
         return failed;
     }
@@ -297,18 +303,26 @@ public sealed partial class TeamsChat(GraphClient graph)
         }
     }
 
-    /// <summary>Graph's error code in a reply's body ({"error":{"code":...}}), or null.</summary>
-    private static string? ErrorCode(byte[] body)
+    /// <summary>Graph's error code and message in a reply's body ({"error":{"code":...,"message":...}}), or nulls.</summary>
+    private static (string? Code, string? Message) Error(byte[] body)
     {
         try
         {
-            return body.Length == 0 ? null : (string?)JsonNode.Parse(body)?["error"]?["code"];
+            var error = body.Length == 0 ? null : JsonNode.Parse(body)?["error"];
+            return ((string?)error?["code"], (string?)error?["message"]);
         }
         catch (Exception error) when (error is JsonException or InvalidOperationException)
         {
-            return null;
+            return (null, null);
         }
     }
+
+    /// <summary>Whether a refusal says someone named couldn't be resolved (their account is gone, or disabled). Graph has
+    /// said it two ways: code noResolvedUsers (Microsoft.Vroom's NoResolvedUsersVroomException, 2 Dec 2026), and code
+    /// invalidRequest with the message "One or more users could not be resolved" (3 Dec 2026).</summary>
+    public static bool UsersUnresolved(string? code, string? message) =>
+        string.Equals(code, "noResolvedUsers", StringComparison.OrdinalIgnoreCase)
+        || message?.Contains("could not be resolved", StringComparison.OrdinalIgnoreCase) == true;
 
     private JsonNode? Write(HttpMethod method, string url, JsonObject payload, string[] scopes)
         => Send(method, url, Encoding.UTF8.GetBytes(payload.ToJsonString()), "application/json", GraphRetryPolicy.Write, scopes);
@@ -331,7 +345,11 @@ public sealed partial class TeamsChat(GraphClient graph)
         if (status >= 500)
             throw new DeliveryUnknownException($"Teams said {status} to {method.Method} {url}: {detail} (not sent again: it may have been applied)");
         if (!reply.IsSuccess)
-            throw new GraphRefusedException(status, $"Teams refused {method.Method} {url} ({status}): {detail}", ErrorCode(reply.Body));
+        {
+            var (code, message) = Error(reply.Body);
+            throw new GraphRefusedException(status, $"Teams refused {method.Method} {url} ({status}): {detail}", code,
+                UsersUnresolved(code, null) || status == 400 && UsersUnresolved(code, message));
+        }
         if (reply.Body.Length == 0)
             return null;
         try

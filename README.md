@@ -253,9 +253,10 @@ Each file, in order, is:
    could open. Teams' own app shares a chat file with the members by itself; through Graph it has to be done
    explicitly, or they'd see the file and get "access denied". **A member whose account is gone or disabled** (a
    leaver still listed in the chat) **is left out**, since they couldn't open it anyway (0.8.0): Graph refuses the
-   whole invite with 400 `noResolvedUsers` (or gives that error for them in a 207), so the invite is sent again one
-   person at a time (by email, then by user id, as an address may not resolve where the account does), and anyone
-   still refused with `noResolvedUsers` is skipped, named on the console and in the log ("Uploaded transcript.md and
+   whole invite with 400 `noResolvedUsers`, or (0.8.2) with 400 `invalidRequest` and the message "One or more users
+   could not be resolved" (or gives either for them in a 207), so the invite is sent again one person at a time (by
+   email, then by user id, as an address may not resolve where the account does), and anyone still refused that way
+   is skipped, named on the console and in the log ("Uploaded transcript.md and
    shared it with 14 people; not shared with: Lee Leaver (account not found)."), and left out of the later files'
    invites. teams-post can't tell beforehand from the chat's member record whether an account has gone (looking each
    person up would need a directory permission it doesn't ask for), so the preview lists everyone as before.

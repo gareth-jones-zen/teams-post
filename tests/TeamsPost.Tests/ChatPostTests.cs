@@ -481,6 +481,43 @@ public class ChatPostTests
     }
 
     [Fact]
+    public void An_invalidRequest_saying_users_could_not_be_resolved_is_a_leaver_too()
+    {
+        // 3 Dec 2026: Graph refused the whole invite with 400 invalidRequest, "One or more users could not be resolved",
+        // not 2 Dec's noResolvedUsers; the same one-by-one fallback applies.
+        using var env = SceneWithLeaver();
+        env.Teams.UnresolvedAsInvalidRequest = true;
+        Assert.Equal(0, env.Run("post", "--chat", Chat, env.MessageFile, "--attach", env.Combine("transcript.md"), "--yes"));
+        Assert.Contains("Uploaded transcript.md and shared it with 2 people; not shared with: Lee Leaver (account not found).", env.Out.ToString());
+        Assert.Equal(5, env.Teams.Invites.Count);   // everyone, each in turn, the leaver again by id
+        Assert.Equal(["alex.example@example.com", "sam.sample@example.com"], SharedWith(env, "item-1"));
+        Assert.Contains("sharing transcript.md refused (400 invalidRequest): someone's account wasn't found; sharing with each member in turn", Log(env));
+        Assert.Single(env.Teams.Messages);
+    }
+
+    [Fact]
+    public void A_207_saying_users_could_not_be_resolved_leaves_just_them_out()
+    {
+        using var env = SceneWithLeaver();
+        env.Teams.UnresolvableAs207 = true;
+        env.Teams.UnresolvedAsInvalidRequest = true;
+        Assert.Equal(0, env.Run("post", "--chat", Chat, env.MessageFile, "--attach", env.Combine("transcript.md"), "--yes"));
+        Assert.Contains("shared it with 2 people; not shared with: Lee Leaver (account not found).", env.Out.ToString());
+        Assert.Equal(3, env.Teams.Invites.Count);
+        Assert.Single(env.Teams.Messages);
+    }
+
+    [Fact]
+    public void Another_invalidRequest_still_stops_before_posting()
+    {
+        using var env = Scene();
+        env.Teams.InviteRefusal = (System.Net.HttpStatusCode.BadRequest, "invalidRequest");
+        Assert.Equal(1, env.Run("post", "--chat", Chat, env.MessageFile, "--attach", env.Combine("transcript.md"), "--yes"));
+        Assert.Single(env.Teams.Invites);   // not retried one by one: "refused (fake)" says nothing of users
+        Assert.Empty(env.Teams.Messages);
+    }
+
+    [Fact]
     public void An_address_that_doesnt_resolve_for_an_account_that_does_is_shared_by_user_id()
     {
         using var env = Scene();

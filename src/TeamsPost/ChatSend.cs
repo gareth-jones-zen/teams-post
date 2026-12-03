@@ -284,7 +284,7 @@ public static partial class Commands
             var refused = chat.Share(file.ItemId, people);
             if (refused.Count == 0)
                 return null;
-            if (refused.Where(r => !Unresolved(r.Code)).Select(r => Who(r.Person)).ToList() is { Count: > 0 } other)
+            if (refused.Where(r => !r.Unresolved).Select(r => Who(r.Person)).ToList() is { Count: > 0 } other)
             {
                 session.Log($"{what}: {file.Name} not shared with {other.Count} member(s)");
                 return $"{file.Name} couldn't be shared with {string.Join(", ", other)}, so they couldn't open it.";
@@ -292,7 +292,7 @@ public static partial class Commands
             oneByOne = refused.Select(r => r.Person).ToList();
             session.Log($"{what}: {file.Name}: no account found for {oneByOne.Count} member(s) ({NoResolvedUsers}); sharing with each of them in turn");
         }
-        catch (GraphRefusedException error) when (Unresolved(error.Code))
+        catch (GraphRefusedException error) when (error.Unresolved)
         {
             oneByOne = people;
             session.Log($"{what}: sharing {file.Name} refused ({error.Status} {error.Code}): someone's account wasn't found; sharing with each member in turn");
@@ -324,17 +324,18 @@ public static partial class Commands
         return null;
     }
 
-    /// <summary>An invite of one person: null when it worked, else Graph's code for them ("(none)" when it gave none). A
-    /// refusal other than noResolvedUsers, or an answer that never came, is thrown.</summary>
+    /// <summary>An invite of one person: null when it worked; NoResolvedUsers when they couldn't be resolved, however
+    /// Graph said it; else Graph's code for them ("(none)" when it gave none). Any other refusal of the whole invite, or
+    /// an answer that never came, is thrown.</summary>
     private static string? ShareOne(TeamsChat chat, DriveFile file, ChatMember person, bool byId)
     {
         try
         {
-            return chat.Share(file.ItemId, [person], byId) is [var refused, ..] ? refused.Code ?? "(none)" : null;
+            return chat.Share(file.ItemId, [person], byId) is [var refused, ..] ? refused.Unresolved ? NoResolvedUsers : refused.Code ?? "(none)" : null;
         }
-        catch (GraphRefusedException error) when (Unresolved(error.Code))
+        catch (GraphRefusedException error) when (error.Unresolved)
         {
-            return error.Code;
+            return NoResolvedUsers;
         }
     }
 

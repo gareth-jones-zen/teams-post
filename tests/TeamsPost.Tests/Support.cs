@@ -324,6 +324,14 @@ public sealed partial class FakeTeams : HttpMessageHandler
 
     public bool UnresolvableAs207 { get; set; }
 
+    /// <summary>How Graph says it can't resolve someone: false, 2 Dec 2026's code noResolvedUsers (Vroom's exception);
+    /// true, 3 Dec 2026's code invalidRequest with "One or more users could not be resolved".</summary>
+    public bool UnresolvedAsInvalidRequest { get; set; }
+
+    private JsonObject UnresolvedError() => UnresolvedAsInvalidRequest
+        ? new JsonObject { ["code"] = "invalidRequest", ["message"] = "One or more users could not be resolved", ["innerError"] = new JsonObject { ["code"] = "invalidRequest" } }
+        : new JsonObject { ["code"] = "noResolvedUsers", ["message"] = "Exception of type 'Microsoft.Vroom.Exceptions.NoResolvedUsersVroomException' was thrown." };
+
     /// <summary>Every invite is refused with this status and error code.</summary>
     public (HttpStatusCode Status, string Code)? InviteRefusal { get; set; }
 
@@ -387,14 +395,7 @@ public sealed partial class FakeTeams : HttpMessageHandler
             var keys = invite["recipients"]!.AsArray().Select(r => (string?)r!["email"] ?? (string?)r!["objectId"] ?? "").ToList();
             // Graph refuses the whole invite when it can't resolve anyone in it, as it did on 2 Dec 2026
             if (!UnresolvableAs207 && keys.Any(Unresolvable.Contains))
-                return Json(HttpStatusCode.BadRequest, new JsonObject
-                {
-                    ["error"] = new JsonObject
-                    {
-                        ["code"] = "noResolvedUsers",
-                        ["message"] = "Exception of type 'Microsoft.Vroom.Exceptions.NoResolvedUsersVroomException' was thrown.",
-                    },
-                });
+                return Json(HttpStatusCode.BadRequest, new JsonObject { ["error"] = UnresolvedError() });
             var value = new JsonArray();
             var partial = false;
             foreach (var key in keys)
@@ -404,7 +405,7 @@ public sealed partial class FakeTeams : HttpMessageHandler
                 if (ShareFails.Contains(key) || Unresolvable.Contains(key))
                 {
                     permission["error"] = Unresolvable.Contains(key)
-                        ? new JsonObject { ["code"] = "noResolvedUsers", ["message"] = "no resolved users (fake)" }
+                        ? UnresolvedError()
                         : new JsonObject { ["code"] = "notAllowed", ["message"] = "not allowed (fake)" };
                     partial = true;
                 }
