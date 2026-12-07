@@ -3,7 +3,7 @@ namespace TeamsPost.Tests;
 /// <summary>Settings that name a shared base file (base = "base-config.toml").</summary>
 public sealed class BaseSettingsTests : IDisposable
 {
-    private readonly string dir = Path.Combine(Path.GetTempPath(), "teams-post-base-" + Guid.NewGuid().ToString("N"));
+    private readonly string dir = TestTemp.NewFolder("base");
 
     private const string Base = """
         login_hint = "me@example.com"
@@ -21,22 +21,9 @@ public sealed class BaseSettingsTests : IDisposable
         push = true
         """;
 
-    public BaseSettingsTests()
-    {
-        Directory.CreateDirectory(dir);
-        File.WriteAllText(Path.Combine(dir, "base-config.toml"), Base);
-    }
+    public BaseSettingsTests() => File.WriteAllText(Path.Combine(dir, "base-config.toml"), Base);
 
-    public void Dispose()
-    {
-        try
-        {
-            Directory.Delete(dir, true);
-        }
-        catch (IOException)
-        {
-        }
-    }
+    public void Dispose() => TestTemp.Delete(dir);
 
     private static string? Env(string name) => name == "LOCALAPPDATA" ? @"C:\Users\me\AppData\Local" : null;
 

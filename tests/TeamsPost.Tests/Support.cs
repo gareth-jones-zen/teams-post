@@ -464,8 +464,7 @@ public sealed class Env : IDisposable
 
     public Env(string settings = Settings)
     {
-        Folder = Path.Combine(Path.GetTempPath(), "teams-post-tests-" + Guid.NewGuid().ToString("N"));
-        Directory.CreateDirectory(Folder);
+        Folder = TestTemp.NewFolder("env");
         ConfigPath = Combine("config.toml");
         System.IO.File.WriteAllText(ConfigPath, settings, new UTF8Encoding(false));
         MessageFile = Combine("2026-11-16.md");
@@ -529,14 +528,5 @@ public sealed class Env : IDisposable
         }
     }
 
-    public void Dispose()
-    {
-        try
-        {
-            Directory.Delete(Folder, true);
-        }
-        catch (IOException)
-        {
-        }
-    }
+    public void Dispose() => TestTemp.Delete(Folder);
 }
