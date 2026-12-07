@@ -21,6 +21,13 @@ public sealed record ChatMessage(string Id, string? Created, string? From, strin
     /// <summary>The attachments' ids and content types (a quoted message is a "messageReference").</summary>
     public IReadOnlyList<(string? Id, string? ContentType)> Attachments { get; init; } = [];
 
+    /// <summary>What a system event was (Graph's eventDetail, as it gave it); null for an ordinary message.</summary>
+    public JsonObject? EventDetail { get; init; }
+
+    /// <summary>A system event (a recording, a call ending, someone added): it carries an eventDetail, or Graph calls
+    /// it systemEventMessage (unknownFutureValue when the Prefer header isn't honoured).</summary>
+    public bool IsSystemEvent => EventDetail is not null || MessageType is "systemEventMessage" or "unknownFutureValue";
+
     /// <summary>A message a person wrote: not a system event, not from an app, not deleted.</summary>
     public bool ByPerson => MessageType == "message" && !Deleted && !FromApplication && FromUserId is not null;
 
@@ -56,6 +63,7 @@ public sealed record ChatMessage(string Id, string? Created, string? From, strin
             FromApplication = from?["application"] is JsonObject,
             FromJson = (JsonObject?)from?.DeepClone(),
             Attachments = attachments,
+            EventDetail = (json?["eventDetail"] as JsonObject)?.DeepClone() as JsonObject,
         };
     }
 }
@@ -141,6 +149,12 @@ public sealed partial class TeamsChat(GraphClient graph)
     /// <summary>What sign-in asks for: enough to post, read back, and know who's signed in.</summary>
     public static readonly string[] SignInScopes = ["ChatMessage.Send", "Chat.Read", "User.Read"];
 
+    /// <summary>Sent with every read of a chat or its messages: without it Graph answers a system event's messageType
+    /// (an evolvable enum) as unknownFutureValue rather than systemEventMessage. If Graph ignores it nothing fails:
+    /// an event is named from its eventDetail either way.</summary>
+    public static IReadOnlyDictionary<string, string> ChatHeaders { get; } =
+        new Dictionary<string, string> { ["Prefer"] = "include-unknown-enum-members" };
+
     public GraphClient Graph { get; } = graph;
 
     private static string Messages(string chatId) => $"/chats/{chatId}/messages";
@@ -154,12 +168,12 @@ public sealed partial class TeamsChat(GraphClient graph)
         Write(HttpMethod.Patch, $"{Messages(chatId)}/{messageId}", payload, EditScopes);
 
     public ChatMessage Get(string chatId, string messageId) =>
-        ChatMessage.Parse(Read($"{Messages(chatId)}/{messageId}", ReadScopes));
+        ChatMessage.Parse(Read($"{Messages(chatId)}/{messageId}", ReadScopes, ChatHeaders));
 
     /// <summary>The newest messages, newest first (Graph allows up to 50 at a time).</summary>
     public IReadOnlyList<ChatMessage> Latest(string chatId, int count)
     {
-        var page = Read($"{Messages(chatId)}?$top={count}&$orderby=createdDateTime%20desc", ReadScopes);
+        var page = Read($"{Messages(chatId)}?$top={count}&$orderby=createdDateTime%20desc", ReadScopes, ChatHeaders);
         return page["value"] is JsonArray items ? items.Select(ChatMessage.Parse).ToList() : [];
     }
 
@@ -179,7 +193,7 @@ public sealed partial class TeamsChat(GraphClient graph)
         string? next = "/me/chats?$expand=lastMessagePreview&$orderby=lastMessagePreview/createdDateTime%20desc&$top=50";
         for (var page = 0; page < pages && !string.IsNullOrEmpty(next); page++)
         {
-            var reply = Read(next, ReadScopes);
+            var reply = Read(next, ReadScopes, ChatHeaders);
             next = (string?)reply["@odata.nextLink"];
             foreach (var item in reply["value"] as JsonArray ?? [])
             {
@@ -196,7 +210,7 @@ public sealed partial class TeamsChat(GraphClient graph)
     /// refusal (GraphRefusedException).</summary>
     public ChatSummary Chat(string chatId)
     {
-        var chat = Read($"/chats/{chatId}", ReadScopes);
+        var chat = Read($"/chats/{chatId}", ReadScopes, ChatHeaders);
         return new ChatSummary((string?)chat["id"] ?? chatId, (string?)chat["topic"], (string?)chat["chatType"] ?? "", null);
     }
 
@@ -291,11 +305,11 @@ public sealed partial class TeamsChat(GraphClient graph)
     /// <summary>A read: retried by M365Graph after a 429, a 5xx or a dropped connection; a 4xx is a
     /// GraphRefusedException, except a throttle that outlasted the tries, which is left as Graph's (Throttled, so held
     /// just after a wake).</summary>
-    private JsonObject Read(string url, string[] scopes)
+    private JsonObject Read(string url, string[] scopes, IReadOnlyDictionary<string, string>? headers = null)
     {
         try
         {
-            return Graph.GetAsync(url, scopes).GetAwaiter().GetResult();
+            return Graph.GetAsync(url, scopes, headers).GetAwaiter().GetResult();
         }
         catch (GraphRequestException error) when ((int)error.Status is >= 400 and < 500 && !error.Throttled)
         {

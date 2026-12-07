@@ -32,6 +32,30 @@ public sealed partial class FakeTeams : HttpMessageHandler
         public string Html { get; set; } = "";
         public JsonArray Mentions { get; set; } = [];
         public bool Deleted { get; set; }
+
+        /// <summary>A system event's detail, as Graph gives it (null for an ordinary message).</summary>
+        public JsonObject? EventDetail { get; set; }
+    }
+
+    /// <summary>Each request's Prefer header (null when it sent none), beside Requests.</summary>
+    public List<(string Method, string Url, string? Prefer)> Prefers { get; } = [];
+
+    /// <summary>Whether Graph honours Prefer: include-unknown-enum-members. Without the header, or when it's ignored,
+    /// a systemEventMessage comes back as unknownFutureValue, as Graph answers an evolvable enum.</summary>
+    public bool HonourPrefer { get; set; } = true;
+
+    private bool allMembers;
+
+    private string TypeOf(Message m) => m.MessageType == "systemEventMessage" && !allMembers ? "unknownFutureValue" : m.MessageType;
+
+    /// <summary>A system event in a chat (no sender, no body), with its detail.</summary>
+    public Message Event(string chat, JsonObject? detail, string created = "2026-11-17T10:00:00.000Z", string messageType = "systemEventMessage")
+    {
+        var message = Add(chat, "");
+        message.MessageType = messageType;
+        message.EventDetail = detail;
+        message.Created = created;
+        return message;
     }
 
     public List<Message> Messages { get; } = [];
@@ -133,14 +157,15 @@ public sealed partial class FakeTeams : HttpMessageHandler
     private static HttpResponseMessage Json(HttpStatusCode status, JsonNode? body) =>
         new(status) { Content = new StringContent(body?.ToJsonString() ?? "", Encoding.UTF8, "application/json") };
 
-    private static JsonObject ToJson(Message m) => new()
+    private JsonObject ToJson(Message m) => new()
     {
         ["id"] = m.Id,
         ["createdDateTime"] = m.Created,
         ["deletedDateTime"] = m.Deleted ? "2026-11-17T11:00:00Z" : null,
         ["chatId"] = m.Chat,
-        ["messageType"] = m.MessageType,
+        ["messageType"] = TypeOf(m),
         ["from"] = From(m),
+        ["eventDetail"] = m.EventDetail?.DeepClone(),
         ["attachments"] = m.Attachments.DeepClone(),
         ["body"] = new JsonObject { ["contentType"] = "html", ["content"] = m.Html },
         ["mentions"] = m.Mentions.DeepClone(),
@@ -182,8 +207,9 @@ public sealed partial class FakeTeams : HttpMessageHandler
                     ["id"] = c.Id, ["topic"] = c.Topic, ["chatType"] = c.Type,
                     ["lastMessagePreview"] = last is null ? null : new JsonObject
                     {
-                        ["id"] = last.Id, ["createdDateTime"] = last.Created, ["isDeleted"] = last.Deleted, ["messageType"] = last.MessageType,
+                        ["id"] = last.Id, ["createdDateTime"] = last.Created, ["isDeleted"] = last.Deleted, ["messageType"] = TypeOf(last),
                         ["body"] = new JsonObject { ["contentType"] = "html", ["content"] = last.Html }, ["from"] = From(last),
+                        ["eventDetail"] = last.EventDetail?.DeepClone(),
                     },
                 });
             var reply = new JsonObject { ["value"] = page };
@@ -216,6 +242,9 @@ public sealed partial class FakeTeams : HttpMessageHandler
         var body = request.Content is null ? null : await request.Content.ReadAsStringAsync(cancel);
         var uri = request.RequestUri!;
         Requests.Add((request.Method.Method, Uri.UnescapeDataString(uri.PathAndQuery), body));
+        var prefer = request.Headers.TryGetValues("Prefer", out var values) ? string.Join(", ", values) : null;
+        Prefers.Add((request.Method.Method, Uri.UnescapeDataString(uri.PathAndQuery), prefer));
+        allMembers = HonourPrefer && prefer?.Contains("include-unknown-enum-members", StringComparison.OrdinalIgnoreCase) == true;
         if (Drive(request, Uri.UnescapeDataString(uri.AbsolutePath), body) is { } drive)
             return drive;
         if (Other(request, Uri.UnescapeDataString(uri.AbsolutePath), Uri.UnescapeDataString(uri.Query)) is { } other)

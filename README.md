@@ -170,6 +170,40 @@ arguments or sign-in (more than 10 `--attach`, a `--name` without an `--attach` 
 take or two files with the same name); 3 `--attach` needs Files.ReadWrite, which no sign-in holds (nothing was
 uploaded or sent).
 
+## Reading a chat: `show`
+
+`show <target or chat id>` prints the newest messages (`--last N`, up to 50), oldest first, each under a heading of
+its id, time and sender; `show <target> <message id>` prints one. It only reads.
+
+**A system event is named on its heading**, from what Graph says it was (the message's `eventDetail`):
+
+```
+1765101234567  2026-12-07 10:00  (system)  [meeting started]
+1765101234999  2026-12-07 10:01  (system)  [recording started]
+1765103754000  2026-12-07 10:42  (system)  [call ended, 42 min, 6 people]
+1765103760000  2026-12-07 10:43  (system)  [recording available, 40 min: Weekly sync-20261207_100012-Meeting Recording.mp4]
+1765103770000  2026-12-07 10:43  (system)  [transcript available]
+```
+
+| Event | Printed |
+|---|---|
+| A recording | `recording started`, `recording in progress`, `recording available, 40 min: <its name>`, `recording failed`; any other status as Graph gives it, `recording (<status>)` |
+| A transcript | `transcript available` (Graph writes it when the transcript exists; there's no event for one starting) |
+| A call | `call started`, `meeting started` or `screen share started`; `call ended, 42 min` (and `, 6 people` when Graph lists them) |
+| People | `Sam added Alex, Jo`, `Sam removed Alex`, `Alex joined`, `Alex left`; where Graph gives no name (it often doesn't) they're counted: `2 people added`, `1 person joined` |
+| The chat | `chat renamed to "<name>"`, `message pinned`, `message unpinned`, `meeting chat settings changed`, `app added: <name>`, `app removed: <name>`, `app updated: <name>` |
+| Anything else, including a type Microsoft adds later | the type's own name, trimmed: `#microsoft.graph.tabUpdatedEventMessageDetail` prints `tabUpdated` |
+| A system message with no detail, or one that can't be read | `system event` |
+
+- A duration is rounded to minutes; under a minute it's in seconds; one that can't be read is left out.
+- Whoever started the event replaces `(system)` when Graph names them.
+- An event is never dropped and never an error. A deleted one says `(deleted)`, as any message does.
+- **Every read of a chat or its messages is sent with `Prefer: include-unknown-enum-members`**, so Graph answers a
+  system event's `messageType` as `systemEventMessage` rather than `unknownFutureValue`. If Graph ignores the header
+  nothing changes: an event is named from its `eventDetail` either way. The header isn't sent on `/me`, a chat's
+  members, the OneDrive calls or any write.
+- An event's names go to the console only, as senders' do: nothing of them is written to the log or the record of posts.
+
 ## Chats waiting on you: `unanswered`
 
 Lists your one-to-one and group chats where the newest message a person wrote is someone else's
@@ -367,5 +401,6 @@ dotnet publish src/TeamsPost.Console -c Release -r win-x64 -o out
 
 The tests run the real Graph client against a fake Teams (and OneDrive) behind a fake HTTP handler, which can lose
 an answer, fail a write, refuse Files.ReadWrite, refuse an upload, fail a share for someone, not resolve someone whose
-account is gone, throttle a read, or store a message differently from how it was sent. Nothing is ever posted, uploaded or shared for real. A tag `v*` builds and
+account is gone, throttle a read, hold system events (as Microsoft's documentation gives them), ignore the `Prefer`
+header, or store a message differently from how it was sent. Nothing is ever posted, uploaded or shared for real. A tag `v*` builds and
 publishes a release.

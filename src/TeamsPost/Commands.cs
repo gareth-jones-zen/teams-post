@@ -317,8 +317,11 @@ public static partial class Commands
             if (!first)
                 session.Out.WriteLine();
             first = false;
-            session.Out.WriteLine($"{message.Id}  {LocalTime(message.Created)}  {message.From ?? "(system)"}"
-                + (message.MessageType == "message" ? "" : $"  [{message.MessageType}]"));
+            // A system event is named from its eventDetail (Events), with whoever started it when Graph names them.
+            var tag = message.IsSystemEvent ? Events.Describe(message.EventDetail)
+                : message.MessageType == "message" ? null : message.MessageType;
+            var from = message.From ?? (message.IsSystemEvent ? Events.Initiator(message.EventDetail) : null) ?? "(system)";
+            session.Out.WriteLine($"{message.Id}  {LocalTime(message.Created)}  {from}" + (tag is null ? "" : $"  [{tag}]"));
             if (message.Deleted)
                 session.Out.WriteLine("  (deleted)");
             else
