@@ -66,6 +66,25 @@ public class SettingsTests
     }
 
     [Fact]
+    public void Lookup_scope_is_read_and_defaults_to_User_ReadBasic_All()
+    {
+        Assert.Equal("User.ReadBasic.All", Load("tenant = \"t\"\n").LookupScope);
+        Assert.Equal("User.ReadBasic.All", Load("lookup_scope = \"\"\n").LookupScope);
+        Assert.Equal("User.Read.All", Load("lookup_scope = \"User.Read.All\"\n").LookupScope);
+        Assert.Contains("lookup_scope must be a string", Refused("lookup_scope = 1\n"));
+        Assert.Contains("lookup_scope must be one permission's name", Refused("lookup_scope = \"User.Read.All Mail.Read\"\n"));
+        Assert.Contains("unknown setting 'lookup_scopes'", Refused("lookup_scopes = \"User.Read.All\"\n"));
+    }
+
+    [Fact]
+    public void Lookup_scope_can_come_from_the_base_file()
+    {
+        using var env = new Env("base = \"base.toml\"\n");
+        File.WriteAllText(env.Combine("base.toml"), "lookup_scope = \"User.Read.All\"\n");
+        Assert.Equal("User.Read.All", Config.Load(env.ConfigPath, env.Variable).LookupScope);
+    }
+
+    [Fact]
     public void A_key_given_twice_is_refused() =>
         Assert.Throws<UsageException>(() => Load("tenant = \"a\"\ntenant = \"b\"\n"));
 
@@ -107,6 +126,13 @@ public class SettingsTests
         var path = Config.CreateDefault(null, env.Variable);
         Assert.Equal(env.Combine("appdata", "teams-post", "config.toml"), path);
         Assert.Contains("[target.team]", File.ReadAllText(path));
+        Assert.Contains("# lookup_scope = \"User.ReadBasic.All\"", File.ReadAllText(path));
         Assert.Empty(Config.Load(path, env.Variable).Targets);
+
+        // the template's lines, uncommented, load (lookup_scope among them, so the strict check knows it)
+        var uncommented = string.Join("\n", File.ReadAllLines(path).Where(l => l.StartsWith("# lookup_scope", StringComparison.Ordinal) || l.StartsWith("# strip_frontmatter", StringComparison.Ordinal))
+            .Select(l => l[2..]));
+        File.WriteAllText(path, uncommented + "\n");
+        Assert.Equal("User.ReadBasic.All", Config.Load(path, env.Variable).LookupScope);
     }
 }

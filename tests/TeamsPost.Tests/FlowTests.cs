@@ -583,9 +583,12 @@ public class CliTests
         {
             Out = output, Env = env.Variable, SignIn = _ => signedIn = true,
             FilesPermission = _ => "Files.ReadWrite needs an admin's approval: ask IT to approve Files.ReadWrite",
+            PeoplePermission = config => $"{config.LookupScope} needs an admin's approval: ask IT to approve {config.LookupScope}",
         }));
         Assert.True(signedIn);
-        Assert.Equal("Signed in.\n  Files.ReadWrite (post --attach): Files.ReadWrite needs an admin's approval: ask IT to approve Files.ReadWrite\n",
+        Assert.Equal("Signed in.\n  Files.ReadWrite (post --attach): Files.ReadWrite needs an admin's approval: ask IT to approve Files.ReadWrite\n"
+                     + "  User.ReadBasic.All (post --people): User.ReadBasic.All needs an admin's approval: ask IT to approve User.ReadBasic.All; "
+                     + $"or set lookup_scope in {env.ConfigPath} to a permission your organisation has granted, such as User.Read.All\n",
             output.ToString().ReplaceLineEndings("\n"));
     }
 

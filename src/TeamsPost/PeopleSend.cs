@@ -1,3 +1,5 @@
+using M365Graph;
+
 namespace TeamsPost;
 
 /// <summary>post --people: a file posted to named people, in the chat that already has exactly them and the signed-in
@@ -31,10 +33,10 @@ public static partial class Commands
         foreach (var who in people)
         {
             var byEmail = who.Contains('@', StringComparison.Ordinal);
-            var matches = chat.FindUsers(who);
+            var matches = LookUp(session, chat, () => chat.FindUsers(who));
             if (matches.Count == 0)
             {
-                var like = byEmail ? [] : chat.UsersStartingWith(who.Split(' ', StringSplitOptions.RemoveEmptyEntries)[0]);
+                var like = byEmail ? [] : LookUp(session, chat, () => chat.UsersStartingWith(who.Split(' ', StringSplitOptions.RemoveEmptyEntries)[0]));
                 throw new RefusedException($"No one in your organisation's directory {(byEmail ? "has the address" : "is called")} '{who}'."
                     + (like.Count > 0 ? $" Did you mean: {string.Join(", ", like.Select(u => $"{u.Name} ({u.Label})"))}?" : "")
                     + " Nothing was sent.");
@@ -87,4 +89,33 @@ public static partial class Commands
                       + (topic is null ? "." : $", named \"{topic}\".");
         return SendInChat(session, "", file, null, attach, yes, again, ChatTarget, created, new NewChat(type, topic, new ChatMember(me, myName), found));
     }
+
+    /// <summary>A directory lookup, with a lookup permission the sign-in doesn't hold (not consented, or needing an
+    /// admin) explained (0.10.1): the permission actually asked for (lookup_scope), the fix, and that lookup_scope can
+    /// name another. Anything else (no sign-in at all, a refusal, a network failure) is left as it was.</summary>
+    private static T LookUp<T>(Session session, TeamsChat chat, Func<T> lookup)
+    {
+        try
+        {
+            return lookup();
+        }
+        catch (SignInNeededException error)
+        {
+            var why = chat.Graph.Explain(error, chat.LookupScopes, TeamsChat.PeopleContext);
+            if (why is not { Kind: PermissionProblemKind.NotConsented or PermissionProblemKind.NeedsAdmin })
+                throw;
+            throw new SignInNeededException(LookupRefused(chat.LookupScopes[0], why.Message, session.Config.Path), why, error);
+        }
+    }
+
+    /// <summary>What post --people says when the sign-in doesn't hold the lookup permission: which one was asked for,
+    /// why and the fix, and lookup_scope.</summary>
+    public static string LookupRefused(string scope, string why, string settings) =>
+        $"Looking people up for post --people needs the {scope} permission, and no sign-in holds it: {why}. "
+        + $"Or {LookupScopeFix(scope, settings)}. Nothing was sent.";
+
+    /// <summary>The other way out when the lookup permission isn't granted: lookup_scope naming one that is.</summary>
+    public static string LookupScopeFix(string scope, string settings) =>
+        $"set lookup_scope in {settings} to a permission your organisation has granted"
+        + (string.Equals(scope, "User.Read.All", StringComparison.OrdinalIgnoreCase) ? "" : ", such as User.Read.All");
 }

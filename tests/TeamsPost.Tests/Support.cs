@@ -100,6 +100,9 @@ public sealed partial class FakeTeams : HttpMessageHandler
             if (RefuseFiles && scopes.Contains("Files.ReadWrite"))
                 throw new SignInNeededException("Files.ReadWrite isn't consented for this sign-in (AADSTS65001). (fake)",
                     PermissionProblems.FromMsal("invalid_grant", "ConsentRequired", "AADSTS65001", ["Files.ReadWrite"], new PermissionContext("x")));
+            if (scopes.FirstOrDefault(Unconsented.Contains) is { } refused)
+                throw new SignInNeededException($"{refused} isn't consented for this sign-in (AADSTS65001). At a console, run: teams-post sign-in",
+                    PermissionProblems.FromMsal("invalid_grant", "ConsentRequired", "AADSTS65001", [refused], new PermissionContext("x")));
             return Task.FromResult("token");
         },
         delay: (_, _) => Task.CompletedTask);
@@ -422,6 +425,10 @@ public sealed partial class FakeTeams : HttpMessageHandler
     /// <summary>The signed-in person's sign-in doesn't hold Files.ReadWrite (never consented, or refused).</summary>
     public bool RefuseFiles { get; set; }
 
+    /// <summary>Permissions the sign-in doesn't hold: a token asked for any of them is refused with AADSTS65001, as
+    /// User.ReadBasic.All was where it needs an admin (8 Dec 2026).</summary>
+    public HashSet<string> Unconsented { get; } = [];
+
     /// <summary>Members (by user id) whose home tenant isn't the signed-in person's.</summary>
     public HashSet<string> Outsiders { get; } = [];
 
@@ -678,6 +685,8 @@ public sealed class Env : IDisposable
             UploadHttp = () => new HttpClient(Teams, disposeHandler: false),
             SignIn = _ => SignIns.Add("sign-in"),
             SignInFiles = _ => SignIns.Add("sign-in --files"),
+            SignInPeople = config => SignIns.Add($"sign-in --people ({config.LookupScope})"),
+            PeoplePermission = _ => null,
             Now = () => new DateTimeOffset(2026, 11, 17, 10, 30, 0, TimeSpan.Zero),
             Wait = Waits.Add,
             RunLock = (_, _) => new Nothing(),

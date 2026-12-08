@@ -137,7 +137,8 @@ public sealed class UploadFailedException(string message) : Exception(message);
 /// been applied, so it's never resent: M365Graph throws GraphDeliveryUnknownException, which becomes
 /// DeliveryUnknownException. A 4xx is a refusal (GraphRefusedException): nothing changed. Reads (GET) are retried
 /// on a 429, a 5xx or a dropped connection.</summary>
-public sealed partial class TeamsChat(GraphClient graph, HttpClient? uploadHttp = null, Action<TimeSpan>? wait = null)
+public sealed partial class TeamsChat(GraphClient graph, HttpClient? uploadHttp = null, Action<TimeSpan>? wait = null,
+    string? lookupScope = null)
 {
     public static readonly string[] SendScopes = ["ChatMessage.Send"];
     public static readonly string[] ReadScopes = ["Chat.Read"];
@@ -240,8 +241,16 @@ public sealed partial class TeamsChat(GraphClient graph, HttpClient? uploadHttp 
 
     // ---------------------------------------------------------------- post --people: finding or creating the chat
 
-    /// <summary>Looking people up in the directory (post --people): the permission calendar-report's lookups use too.</summary>
-    public static readonly string[] DirectoryScopes = ["User.ReadBasic.All"];
+    /// <summary>Looking people up in the directory (post --people): the settings' lookup_scope, User.ReadBasic.All by
+    /// default (the permission calendar-report's lookups use too, and its lookup_scope likewise).</summary>
+    public string[] LookupScopes { get; } = [lookupScope is { Length: > 0 } scope ? scope : Config.DefaultLookupScope];
+
+    /// <summary>What the lookup permission is for, and the command that asks for it (0.10.1).</summary>
+    public static PermissionContext PeopleContext { get; } = new("teams-post")
+    {
+        Feature = "post --people: looking people up in the directory",
+        ConsentCommand = "teams-post sign-in --people",
+    };
 
     /// <summary>How many pages of /me/chats (50 chats each, with their members) post --people looks through.</summary>
     public const int ChatSearchPages = 100;
@@ -261,7 +270,7 @@ public sealed partial class TeamsChat(GraphClient graph, HttpClient? uploadHttp 
         var filter = who.Contains('@', StringComparison.Ordinal)
             ? $"mail eq '{Quoted(who)}' or userPrincipalName eq '{Quoted(who)}'"
             : $"displayName eq '{Quoted(who)}'";
-        var found = Users(Read($"/users?$filter={filter}&{UserFields}&$top=20", DirectoryScopes));
+        var found = Users(Read($"/users?$filter={filter}&{UserFields}&$top=20", LookupScopes));
         return found.Where(u => who.Contains('@', StringComparison.Ordinal)
                 ? string.Equals(u.Mail, who, StringComparison.OrdinalIgnoreCase) || string.Equals(u.Upn, who, StringComparison.OrdinalIgnoreCase)
                 : string.Equals(u.Name, who, StringComparison.OrdinalIgnoreCase))
@@ -270,7 +279,7 @@ public sealed partial class TeamsChat(GraphClient graph, HttpClient? uploadHttp 
 
     /// <summary>Up to five people whose display name starts with this, to suggest when a name matches no one.</summary>
     public IReadOnlyList<DirectoryUser> UsersStartingWith(string text) =>
-        Users(Read($"/users?$filter=startswith(displayName,'{Quoted(text)}')&{UserFields}&$top=5", DirectoryScopes));
+        Users(Read($"/users?$filter=startswith(displayName,'{Quoted(text)}')&{UserFields}&$top=5", LookupScopes));
 
     /// <summary>The signed-in person's chats with their members' user ids, every page up to ChatSearchPages; complete
     /// is false when there were more. (Graph gives at most 25 members a chat this way, which can't hide an exact

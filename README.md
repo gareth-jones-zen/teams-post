@@ -53,14 +53,17 @@ asks for each permission only when a command needs it:
 | `post --chat` (reading) | `GET /chats/{chat}[/members]`, `GET /me`, `GET /chats/{chat}/messages/{id}` | **Chat.Read**, **User.Read** |
 | `post --chat --attach --yes` (each file) | `PUT /me/drive/root:/Microsoft Teams Chat Files/{name}:/content`, `GET /me/drive/items/{id}`, `POST /me/drive/items/{id}/invite` | **Files.ReadWrite** |
 | `post --chat --attach --yes` (a file over 4 MB) | `POST /me/drive/root:/Microsoft Teams Chat Files/{name}:/createUploadSession`, then `PUT` (each part), `GET` and `DELETE` to the session's own URL, which carries its own authorisation (no token is sent to it) | **Files.ReadWrite** |
-| `post --people` (reading) | `GET /users?$filter=...` (each person), `GET /me/chats?$expand=members`, `GET /chats/{chat}?$expand=lastMessagePreview` | **User.ReadBasic.All**, **Chat.Read** |
+| `post --people` (reading) | `GET /users?$filter=...` (each person), `GET /me/chats?$expand=members`, `GET /chats/{chat}?$expand=lastMessagePreview` | **User.ReadBasic.All** (or `lookup_scope`), **Chat.Read** |
 | `post --people --yes` (no chat yet) | `POST /chats` | **Chat.ReadWrite** |
 
 `sign-in` asks for ChatMessage.Send, Chat.Read and User.Read. Chat.ReadWrite is asked for the first time you
 edit, because it's the only delegated permission Graph accepts for changing a chat message; `post --people` uses it
 too to create a chat (Graph's least for that is Chat.Create, but it accepts Chat.ReadWrite, so no further permission is
 asked for). **User.ReadBasic.All** (reading people's names and addresses from the directory, the permission other
-tools use for looking people up) is asked for the first time you post with `--people`.
+tools use for looking people up) is asked for the first time you post with `--people` (at a console), or ahead of
+time with `teams-post sign-in --people`. **Where it needs an admin and User.Read.All is already granted**, set
+`lookup_scope = "User.Read.All"` in the settings (0.10.1; any permission that reads users' names and addresses will
+do, as calendar-report's `lookup_scope`): `post --people` and `sign-in --people` then ask for that instead.
 **Files.ReadWrite** is asked for the first time you attach a file (at a console), or ahead of time with
 `teams-post sign-in --files`: it's the least Graph accepts for uploading to your OneDrive and sharing the file.
 Many organisations need an admin to approve one or more of these: the sign-in shows an "Approval
@@ -72,6 +75,11 @@ consented** (run `teams-post sign-in --files` and accept the prompt), **needs an
 users here can't consent to it: ask IT, naming the permission and the app with its id; `sign-in --files` prints the
 request for IT word for word), or the sign-in itself (run `teams-post sign-in`). **`sign-in`** ends with a line saying
 whether Files.ReadWrite is granted, and if not, which kind and the fix.
+
+**Without the lookup permission, `post --people` exits 2** with nothing sent, and says which permission it asked for
+(`lookup_scope`'s), which kind of problem it is and the fix (`teams-post sign-in --people`, or the request for IT), and
+that `lookup_scope` can name one your organisation has granted, such as User.Read.All. **`sign-in`** (without
+`--people`) ends with a line saying the same for it.
 
 ## Sharing settings with other tools: `base`
 
@@ -100,6 +108,7 @@ state_file = "..."                  # optional; default %LOCALAPPDATA%\teams-pos
 log_file = "..."                    # optional; default %LOCALAPPDATA%\teams-post\teams-post.log
 draft_marker = "[DRAFT]"            # a file containing this is refused ("" for no check)
 strip_frontmatter = true            # a leading --- YAML --- block is ignored
+lookup_scope = "User.ReadBasic.All" # optional: the permission post --people looks people up with (User.Read.All works too)
 settle_minutes = 5                  # optional, usually in the base: see below
 
 [target.marketing]
@@ -142,8 +151,10 @@ supported yet: it needs ChannelMessage.Send, which isn't in use yet.
 
 ```
 teams-post config                           create the settings file (if missing) and say where it is
-teams-post sign-in [--files]                sign in to Microsoft (once; opens a browser); --files also asks
-                                            for Files.ReadWrite, which post --attach needs
+teams-post sign-in [--files] [--people]     sign in to Microsoft (once; opens a browser); --files also asks
+                                            for Files.ReadWrite, which post --attach needs; --people for
+                                            lookup_scope (default User.ReadBasic.All), which post --people
+                                            looks people up with
 teams-post post <target> <file.md>          show what would be posted (sends nothing)
 teams-post post <target> <file.md> --yes    post it, then read it back
 teams-post post --chat <chat id> <file.md> [--attach FILE [--name NAME]]... [--yes]
@@ -351,7 +362,8 @@ and it's **read back:** every file must be on the message, or it says which aren
 `post --people "Paul North, Jake List" <file.md>` posts the file to those people without your needing the chat's id,
 in place of a target or `--chat`. Each is a display name or an email address, separated by commas, up to 20.
 
-- **Each person is looked up in your organisation's directory** (User.ReadBasic.All): an email address by mail or
+- **Each person is looked up in your organisation's directory** (User.ReadBasic.All, or the permission
+  `lookup_scope` names, such as User.Read.All where only that is granted): an email address by mail or
   sign-in name, a name matched whole and ignoring case. **Anyone unknown, or a name more than one person has, is
   refused before anything is sent**: an unknown name suggests up to five whose name starts the same way ("Did you
   mean: ..."); a shared one lists them all, with their addresses, to name by address instead. Naming yourself is
@@ -454,7 +466,7 @@ dotnet publish src/TeamsPost.Console -c Release -r win-x64 -o out
 ```
 
 The tests run the real Graph client against a fake Teams (and OneDrive) behind a fake HTTP handler, which can lose
-an answer, fail a write, refuse Files.ReadWrite, refuse an upload, take a large file in parts through an upload session
+an answer, fail a write, refuse Files.ReadWrite or the lookup permission, refuse an upload, take a large file in parts through an upload session
 (and fail a part, lose a part's answer or refuse it), fail a share for someone, not resolve someone whose
 account is gone, look people up in a directory, create a chat (or refuse to, or lose the answer), throttle a read, hold system events (as Microsoft's documentation gives them), ignore the `Prefer`
 header, or store a message differently from how it was sent. Nothing is ever posted, uploaded or shared for real. A tag `v*` builds and

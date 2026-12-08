@@ -11,9 +11,9 @@ public class PeopleTests
     private static readonly (string Id, string Name) Twin2 = ("user-twin2", "Chris Twin");
     private static readonly (string Id, string Name) Gus = ("user-gus", "Gus Guest");
 
-    private static Env Scene()
+    private static Env Scene(string settings = Env.Settings)
     {
-        var env = new Env();
+        var env = new Env(settings);
         foreach (var person in new[] { People.Alex, People.Sam, People.Pat, Twin1, Twin2 })
             env.Teams.Person(person);
         env.Teams.Person(Gus, guest: true);
@@ -258,5 +258,82 @@ public class PeopleTests
         var many = string.Join(", ", Enumerable.Range(1, Commands.MaxPeople + 1).Select(n => $"Person {n}"));
         Assert.Equal(2, env.Run("post", "--people", many, env.MessageFile));
         Assert.Contains("up to 20 people", env.Err.ToString());
+    }
+
+    // ---------------------------------------------------------------- lookup_scope (0.10.1)
+
+    private const string ReadAll = "lookup_scope = \"User.Read.All\"\n" + Env.Settings;
+
+    [Fact]
+    public void People_are_looked_up_with_User_ReadBasic_All_by_default()
+    {
+        using var env = Scene();
+        env.Teams.AddChat(People.AlexChat, "oneOnOne", null, People.Alex);
+        Assert.Equal(0, env.Run("post", "--people", "Alex Example", env.MessageFile));
+        Assert.Equal(1, env.Run("post", "--people", "Nobody Known", env.MessageFile));   // a miss asks for suggestions too
+        var directory = env.Teams.Scopes.Where(s => s.Any(x => x.StartsWith("User.Read", StringComparison.Ordinal) && x != "User.Read")).ToList();
+        Assert.NotEmpty(directory);
+        Assert.All(directory, s => Assert.Equal(["User.ReadBasic.All"], s));
+    }
+
+    [Fact]
+    public void People_are_looked_up_with_the_lookup_scope_set()
+    {
+        using var env = Scene(ReadAll);
+        env.Teams.AddChat(People.AlexChat, "oneOnOne", null, People.Alex);
+        Assert.Equal(0, env.Run("post", "--people", "alex.example@example.com", env.MessageFile, "--yes"));
+        Assert.Equal(People.AlexChat, Assert.Single(env.Teams.Messages).Chat);
+        Assert.Contains(env.Teams.Scopes, s => s.SequenceEqual(["User.Read.All"]));
+        Assert.DoesNotContain(env.Teams.Scopes, s => s.Contains("User.ReadBasic.All"));
+
+        // a name that matches no one: the suggestions are looked up the same way
+        Assert.Equal(1, env.Run("post", "--people", "Alex Exampel", env.MessageFile));
+        Assert.Contains("Did you mean: Alex Example", env.Err.ToString());
+        Assert.DoesNotContain(env.Teams.Scopes, s => s.Contains("User.ReadBasic.All"));
+    }
+
+    [Fact]
+    public void A_lookup_permission_not_consented_is_named_with_the_fix_and_lookup_scope()
+    {
+        using var env = Scene();
+        env.Teams.Unconsented.Add("User.ReadBasic.All");
+        Assert.Equal(2, env.Run("post", "--people", "Alex Example", env.MessageFile, "--yes"));
+        var said = env.Err.ToString();
+        Assert.StartsWith("Looking people up for post --people needs the User.ReadBasic.All permission, and no sign-in holds it: "
+                          + "User.ReadBasic.All not consented (it may need an admin) (AADSTS65001): run `teams-post sign-in --people` at a console", said);
+        Assert.Contains("ask IT to approve User.ReadBasic.All (delegated, Microsoft Graph)", said);
+        Assert.Contains($". Or set lookup_scope in {env.ConfigPath} to a permission your organisation has granted, such as User.Read.All. Nothing was sent.", said);
+        Assert.DoesNotContain("At a console, run: teams-post sign-in", said);
+        Assert.Equal(0, env.Teams.Writes);
+        Assert.Empty(env.Records);
+    }
+
+    [Fact]
+    public void The_consent_message_names_the_permission_actually_asked_for()
+    {
+        using var env = Scene(ReadAll);
+        env.Teams.Unconsented.Add("User.Read.All");
+        Assert.Equal(2, env.Run("post", "--people", "Alex Example", env.MessageFile));
+        var said = env.Err.ToString();
+        Assert.StartsWith("Looking people up for post --people needs the User.Read.All permission, and no sign-in holds it: User.Read.All not consented", said);
+        Assert.DoesNotContain("User.ReadBasic.All", said);
+        Assert.Contains($". Or set lookup_scope in {env.ConfigPath} to a permission your organisation has granted. Nothing was sent.", said);
+        Assert.Equal(0, env.Teams.Writes);
+    }
+
+    [Fact]
+    public void Sign_in_people_asks_for_the_lookup_scope_set()
+    {
+        using var env = Scene(ReadAll);
+        Assert.Equal(0, env.Run("sign-in", "--people"));
+        Assert.Equal(["sign-in --people (User.Read.All)"], env.SignIns);
+        Assert.Equal("Signed in, with User.Read.All.\n  Files.ReadWrite (post --attach): granted\n", env.Out.ToString().ReplaceLineEndings("\n"));
+
+        Assert.Equal(0, env.Run("sign-in", "--files", "--people"));
+        Assert.Equal(["sign-in --people (User.Read.All)", "sign-in --files", "sign-in --people (User.Read.All)"], env.SignIns);
+        Assert.Equal("Signed in, with Files.ReadWrite and User.Read.All.\n", env.Out.ToString().ReplaceLineEndings("\n"));
+
+        Assert.Equal(0, env.Run("sign-in"));
+        Assert.Equal("Signed in.\n  Files.ReadWrite (post --attach): granted\n  User.Read.All (post --people): granted\n", env.Out.ToString().ReplaceLineEndings("\n"));
     }
 }

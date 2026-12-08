@@ -25,6 +25,14 @@ public sealed class CliHost
     public Func<Config, string?> FilesPermission { get; init; } = config =>
         Cli.GraphFor(config).ExplainMissing(TeamsChat.FileScopes, TeamsChat.FilesContext)?.Message;
 
+    /// <summary>Sign in, interactively, asking for the lookup_scope permission too (sign-in --people, 0.10.1).</summary>
+    public Action<Config> SignInPeople { get; init; } = Cli.SignInPeople;
+
+    /// <summary>After a sign-in without --people: what's missing for post --people (the lookup_scope permission) and
+    /// the fix, or null when it's granted (0.10.1).</summary>
+    public Func<Config, string?> PeoplePermission { get; init; } = config =>
+        Cli.GraphFor(config).ExplainMissing([config.LookupScope], TeamsChat.PeopleContext)?.Message;
+
     /// <summary>The HTTP client for an upload session's own, pre-authenticated URL (post --attach, a file over 4 MB),
     /// which never gets the sign-in's token; null: TeamsChat's own. Tests give their fake.</summary>
     public Func<HttpClient?> UploadHttp { get; init; } = () => null;
@@ -60,8 +68,10 @@ public static class Cli
         "teams-post: post a markdown file to a Microsoft Teams chat, read it back, and edit it later; list the chats\n" +
         "waiting on you, and reply in one.\n\n" +
         "    teams-post config                           create the settings file (if missing) and say where it is\n" +
-        "    teams-post sign-in [--files]                sign in to Microsoft (once; opens a browser); --files also\n" +
-        "                                                asks for Files.ReadWrite, which post --attach needs\n" +
+        "    teams-post sign-in [--files] [--people]     sign in to Microsoft (once; opens a browser); --files also\n" +
+        "                                                asks for Files.ReadWrite, which post --attach needs;\n" +
+        "                                                --people for lookup_scope (default User.ReadBasic.All),\n" +
+        "                                                which post --people looks people up with\n" +
         "    teams-post post <target> <file.md>          show what would be posted (sends nothing)\n" +
         "    teams-post post <target> <file.md> --yes    post it, then read it back\n" +
         "    teams-post post --chat <chat id> <file.md> [--attach FILE [--name NAME]]... [--yes]\n" +
@@ -109,7 +119,7 @@ public static class Cli
     {
         public string? Config;
         public string Command = "";
-        public bool Yes, Again, Json, External, Files;
+        public bool Yes, Again, Json, External, Files, Lookup;
         public List<AttachFile> Attach = [];
         public int? Hours;
         public string? Chat, To, Topic;
@@ -153,6 +163,26 @@ public static class Cli
         }
     }
 
+    /// <summary>sign-in --people: the usual permissions, then lookup_scope's (asked for on its own, so a refusal of it
+    /// leaves the rest signed in), the one post --people looks people up with (0.10.1).</summary>
+    public static void SignInPeople(Config config)
+    {
+        var graph = GraphFor(config);
+        graph.TokenAsync(TeamsChat.SignInScopes, true).GetAwaiter().GetResult();
+        string[] scopes = [config.LookupScope];
+        try
+        {
+            graph.TokenAsync(scopes, true).GetAwaiter().GetResult();
+        }
+        catch (SignInNeededException error)
+        {
+            var why = PermissionProblems.Classify(error, scopes, TeamsChat.PeopleContext);
+            throw new SignInNeededException($"{config.LookupScope} wasn't granted: {why?.Message ?? error.Message}\n"
+                + (why?.ItRequest is { } request ? $"For IT: {request}\n" : "")
+                + $"post --people can't look people up until then; or {TeamsPost.Commands.LookupScopeFix(config.LookupScope, config.Path)}.", error);
+        }
+    }
+
     public static int Run(IReadOnlyList<string> argv, CliHost? host = null)
     {
         host ??= new CliHost();
@@ -185,11 +215,24 @@ public static class Cli
             {
                 if (options.Files)
                     host.SignInFiles(config);
-                else
+                if (options.Lookup)
+                    host.SignInPeople(config);
+                if (!options.Files && !options.Lookup)
                     host.SignIn(config);
-                host.Out.WriteLine(options.Files ? "Signed in, with Files.ReadWrite." : "Signed in.");
+                var with = new List<string>();
+                if (options.Files)
+                    with.Add("Files.ReadWrite");
+                if (options.Lookup)
+                    with.Add(config.LookupScope);
+                host.Out.WriteLine(with.Count == 0 ? "Signed in." : $"Signed in, with {string.Join(" and ", with)}.");
                 if (!options.Files)
                     host.Out.WriteLine($"  Files.ReadWrite (post --attach): {host.FilesPermission(config) ?? "granted"}");
+                // The permission post --people looks people up with, as lookup_scope names it (0.10.1).
+                if (!options.Lookup)
+                    host.Out.WriteLine($"  {config.LookupScope} (post --people): "
+                                       + (host.PeoplePermission(config) is { } missing
+                                           ? $"{missing}; or {TeamsPost.Commands.LookupScopeFix(config.LookupScope, config.Path)}"
+                                           : "granted"));
                 return 0;
             }
             var attach = options.Attach.Count == 0 ? null : new AttachRequest(options.Attach, options.External);
@@ -197,7 +240,7 @@ public static class Cli
             var session = new Session
             {
                 Config = config,
-                Chat = () => new TeamsChat(graph ??= host.Graph(config), host.UploadHttp(), host.Wait),
+                Chat = () => new TeamsChat(graph ??= host.Graph(config), host.UploadHttp(), host.Wait, config.LookupScope),
                 Out = host.Out,
                 Log = log,
                 Now = host.Now,
@@ -381,6 +424,9 @@ public static class Cli
                     break;
                 case ("sign-in", "--files"):
                     options.Files = true;
+                    break;
+                case ("sign-in", "--people"):
+                    options.Lookup = true;
                     break;
                 case ("unanswered", "--json"):
                     options.Json = true;

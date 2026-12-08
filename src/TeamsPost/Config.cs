@@ -82,6 +82,7 @@ public sealed record Target(string Name, Destination Destination, Mention Mentio
 ///     log_file = "..."                    # optional; default %LOCALAPPDATA%\teams-post\teams-post.log
 ///     draft_marker = "[DRAFT]"            # a file containing this is refused ("" for no check)
 ///     strip_frontmatter = true            # a leading --- YAML --- block is ignored
+///     lookup_scope = "User.ReadBasic.All" # optional: the permission post --people looks people up with
 ///
 ///     [target.marketing]
 ///     chat = "19:...@thread.v2"
@@ -106,6 +107,7 @@ public sealed partial class Config
         "# log_file = \"...\"                  # default %LOCALAPPDATA%\\teams-post\\teams-post.log\n" +
         "# draft_marker = \"[DRAFT]\"          # a file containing this is refused (\"\" for no check)\n" +
         "# strip_frontmatter = true          # a leading --- YAML --- block is ignored\n" +
+        "# lookup_scope = \"User.ReadBasic.All\" # the permission post --people looks people up with (User.Read.All works too)\n" +
         "\n" +
         "# One table per place you post to. The chat id is in the chat's link in Teams (19:...@thread.v2).\n" +
         "# [target.team]\n" +
@@ -120,7 +122,7 @@ public sealed partial class Config
 
     /// <summary>Every top-level setting: the strict check's list, and what a base file may supply.</summary>
     public static readonly string[] KnownKeys =
-        ["login_hint", "tenant", "msal_cache", "state_file", "log_file", "draft_marker", "strip_frontmatter", "target", "unanswered",
+        ["login_hint", "tenant", "msal_cache", "state_file", "log_file", "draft_marker", "strip_frontmatter", "lookup_scope", "target", "unanswered",
          Settling.SettingName];
 
     private static readonly string[] TopKeys = KnownKeys;
@@ -135,6 +137,14 @@ public sealed partial class Config
     public required string LogFile { get; init; }
     public string DraftMarker { get; init; } = "[DRAFT]";
     public bool StripFrontmatter { get; init; } = true;
+
+    /// <summary>The default lookup_scope: the narrowest permission that reads people's names and addresses.</summary>
+    public const string DefaultLookupScope = "User.ReadBasic.All";
+
+    /// <summary>lookup_scope: the delegated permission post --people looks people up in the directory with (0.10.1).
+    /// User.ReadBasic.All by default; where that needs an admin and User.Read.All is already granted, User.Read.All
+    /// (as calendar-report's lookup_scope).</summary>
+    public string LookupScope { get; init; } = DefaultLookupScope;
     public IReadOnlyDictionary<string, Target> Targets { get; init; } = new Dictionary<string, Target>();
     public UnansweredSettings Unanswered { get; init; } = new();
 
@@ -248,6 +258,11 @@ public sealed partial class Config
                 bool b => b,
                 _ => throw new UsageException($"{full}: strip_frontmatter must be true or false."),
             },
+            LookupScope = OptionalString(raw, "lookup_scope", full) is { Length: > 0 } scope
+                ? scope.Any(char.IsWhiteSpace)
+                    ? throw new UsageException($"{full}: lookup_scope must be one permission's name, such as \"User.Read.All\", not {Describe(scope)}.")
+                    : scope
+                : DefaultLookupScope,
             Targets = targets,
             Unanswered = raw.TryGetValue("unanswered", out var u) ? ReadUnanswered(full, u) : new UnansweredSettings(),
             SettleMinutes = settleMinutes,
