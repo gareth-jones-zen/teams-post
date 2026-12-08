@@ -212,26 +212,100 @@ public sealed partial class FakeTeams : HttpMessageHandler
                         ["eventDetail"] = last.EventDetail?.DeepClone(),
                     },
                 });
+            var withMembers = query.Contains("$expand=members", StringComparison.Ordinal);
+            if (withMembers)
+                foreach (var (item, (c, _)) in page.Zip(ordered.Skip(skip).Take(ChatPageSize)))
+                {
+                    item!["members"] = MembersOf(c);
+                    item.AsObject().Remove("lastMessagePreview");   // only what was asked for
+                }
             var reply = new JsonObject { ["value"] = page };
             if (skip + ChatPageSize < ordered.Count)
-                reply["@odata.nextLink"] = $"https://graph.microsoft.com/v1.0/me/chats?$top=50&$skiptoken={skip + ChatPageSize}";
+                reply["@odata.nextLink"] = $"https://graph.microsoft.com/v1.0/me/chats?{(withMembers ? "$expand=members&" : "")}$top=50&$skiptoken={skip + ChatPageSize}";
             return Json(HttpStatusCode.OK, reply);
         }
+        if (path == "/v1.0/users")
+            return Json(HttpStatusCode.OK, new JsonObject { ["value"] = new JsonArray([.. Lookup(query).Select(u => (JsonNode)new JsonObject
+            {
+                ["id"] = u.Id, ["displayName"] = u.Name, ["mail"] = u.Mail, ["userPrincipalName"] = u.Upn,
+            })]) });
         var chat = ChatRoute().Match(path);
         if (!chat.Success)
             return null;
         if (!Chats.TryGetValue(chat.Groups[1].Value, out var found))
             return Json(HttpStatusCode.NotFound, new JsonObject { ["error"] = "no chat (fake)" });
         if (!chat.Groups[2].Success)
-            return Json(HttpStatusCode.OK, new JsonObject { ["id"] = found.Id, ["topic"] = found.Topic, ["chatType"] = found.Type });
+        {
+            var summary = new JsonObject { ["id"] = found.Id, ["topic"] = found.Topic, ["chatType"] = found.Type };
+            if (query.Contains("$expand=lastMessagePreview", StringComparison.Ordinal))
+                summary["lastMessagePreview"] = Newest(found.Id).FirstOrDefault() is { } last
+                    ? new JsonObject { ["id"] = last.Id, ["createdDateTime"] = last.Created, ["messageType"] = TypeOf(last) }
+                    : null;
+            return Json(HttpStatusCode.OK, summary);
+        }
+        return Json(HttpStatusCode.OK, new JsonObject { ["value"] = MembersOf(found) });
+    }
+
+    private JsonArray MembersOf(Chat chat)
+    {
         var members = new JsonArray();
-        foreach (var (id, name) in found.Members)
+        foreach (var (id, name) in chat.Members)
             members.Add((JsonNode)new JsonObject
             {
+                ["@odata.type"] = "#microsoft.graph.aadUserConversationMember",
                 ["userId"] = id, ["displayName"] = name, ["email"] = EmailOf(name),
                 ["tenantId"] = Outsiders.Contains(id) ? "other-tenant" : "tenant-id",
             });
-        return Json(HttpStatusCode.OK, new JsonObject { ["value"] = members });
+        return members;
+    }
+
+    // ---------------------------------------------------------------- the directory and new chats, for post --people
+
+    /// <summary>The organisation's directory: each person's id, name, email and sign-in name (a guest's has #EXT#).</summary>
+    public List<(string Id, string Name, string? Mail, string? Upn)> Directory { get; } = [];
+
+    /// <summary>A person in the directory, with the email EmailOf gives (as their chat membership says).</summary>
+    public void Person((string Id, string Name) who, bool guest = false) =>
+        Directory.Add((who.Id, who.Name, EmailOf(who.Name),
+            guest ? EmailOf(who.Name).Replace('@', '_') + "#EXT#@example.onmicrosoft.com" : EmailOf(who.Name)));
+
+    [GeneratedRegex(@"'((?:[^']|'')*)'")]
+    private static partial Regex Literal();
+
+    /// <summary>/users?$filter=..., as Graph answers the three filters post --people sends (eq ignores case).</summary>
+    private IEnumerable<(string Id, string Name, string? Mail, string? Upn)> Lookup(string query)
+    {
+        var value = Literal().Match(query).Groups[1].Value.Replace("''", "'", StringComparison.Ordinal);
+        if (query.Contains("startswith(displayName,", StringComparison.Ordinal))
+            return Directory.Where(u => u.Name.StartsWith(value, StringComparison.OrdinalIgnoreCase)).Take(5);
+        if (query.Contains("displayName eq", StringComparison.Ordinal))
+            return Directory.Where(u => string.Equals(u.Name, value, StringComparison.OrdinalIgnoreCase));
+        return Directory.Where(u => string.Equals(u.Mail, value, StringComparison.OrdinalIgnoreCase) || string.Equals(u.Upn, value, StringComparison.OrdinalIgnoreCase));
+    }
+
+    /// <summary>Each POST /chats body, in order.</summary>
+    public List<JsonNode> CreatedChats { get; } = [];
+
+    /// <summary>POST /chats is refused with this status.</summary>
+    public HttpStatusCode? RefuseCreateChat { get; set; }
+
+    /// <summary>POST /chats creates the chat, then its answer is lost.</summary>
+    public bool LoseCreateChat { get; set; }
+
+    private HttpResponseMessage CreateChat(string body)
+    {
+        var request = JsonNode.Parse(body)!;
+        CreatedChats.Add(request);
+        if (RefuseCreateChat is { } refused)
+            return Json(refused, new JsonObject { ["error"] = new JsonObject { ["code"] = "Forbidden", ["message"] = "can't create chats (fake)" } });
+        var ids = request["members"]!.AsArray().Select(m => Regex.Match((string)m!["user@odata.bind"]!, @"users\('([^']+)'\)").Groups[1].Value).ToList();
+        var others = ids.Where(id => id != MeId).Select(id => (id, Directory.FirstOrDefault(u => u.Id == id).Name ?? id)).ToArray();
+        var type = (string)request["chatType"]!;
+        var id = type == "oneOnOne" ? $"19:{MeId}_{others[0].id}@unq.gbl.spaces" : $"19:created{CreatedChats.Count}@thread.v2";
+        AddChat(id, type, (string?)request["topic"], others);
+        if (LoseCreateChat)
+            throw new IOException("connection reset (fake)");
+        return Json(HttpStatusCode.Created, new JsonObject { ["id"] = id, ["chatType"] = type, ["topic"] = request["topic"]?.DeepClone() });
     }
 
     [GeneratedRegex(@"^/v1\.0/chats/([^/]+)(/members)?$")]
@@ -239,14 +313,21 @@ public sealed partial class FakeTeams : HttpMessageHandler
 
     protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancel)
     {
-        var body = request.Content is null ? null : await request.Content.ReadAsStringAsync(cancel);
         var uri = request.RequestUri!;
+        if (uri.Host == UploadHost)
+        {
+            Requests.Add((request.Method.Method, uri.AbsoluteUri, null));
+            return await UploadSession(request, cancel);
+        }
+        var body = request.Content is null ? null : await request.Content.ReadAsStringAsync(cancel);
         Requests.Add((request.Method.Method, Uri.UnescapeDataString(uri.PathAndQuery), body));
         var prefer = request.Headers.TryGetValues("Prefer", out var values) ? string.Join(", ", values) : null;
         Prefers.Add((request.Method.Method, Uri.UnescapeDataString(uri.PathAndQuery), prefer));
         allMembers = HonourPrefer && prefer?.Contains("include-unknown-enum-members", StringComparison.OrdinalIgnoreCase) == true;
         if (Drive(request, Uri.UnescapeDataString(uri.AbsolutePath), body) is { } drive)
             return drive;
+        if (request.Method == HttpMethod.Post && uri.AbsolutePath == "/v1.0/chats")
+            return CreateChat(body!);
         if (Other(request, Uri.UnescapeDataString(uri.AbsolutePath), Uri.UnescapeDataString(uri.Query)) is { } other)
             return other;
         var route = Route().Match(Uri.UnescapeDataString(uri.AbsolutePath));
@@ -386,6 +467,87 @@ public sealed partial class FakeTeams : HttpMessageHandler
     [GeneratedRegex(@"^/v1\.0/me/drive/root:/(.+):/content$")]
     private static partial Regex UploadRoute();
 
+    [GeneratedRegex(@"^/v1\.0/me/drive/root:/(.+):/createUploadSession$")]
+    private static partial Regex SessionRoute();
+
+    // ---------------------------------------------------------------- upload sessions, for a file over 4 MB
+
+    /// <summary>Where the fake's upload sessions live: not Graph's host, as OneDrive's aren't.</summary>
+    public const string UploadHost = "upload.example-my.sharepoint.com";
+
+    public sealed class Session
+    {
+        public required string Path { get; init; }
+        public required string Url { get; init; }
+        public JsonNode? Request { get; init; }
+        public List<byte> Received { get; } = [];
+        public bool Cancelled { get; set; }
+        public bool Finished { get; set; }
+    }
+
+    /// <summary>Every upload session created, in order.</summary>
+    public List<Session> Sessions { get; } = [];
+
+    /// <summary>Each request to an upload session's URL: method, Content-Range, length, and whether it carried an
+    /// Authorization header (it never should).</summary>
+    public List<(string Method, string Url, string? Range, long? Length, bool Authorised)> UploadRequests { get; } = [];
+
+    /// <summary>The next this many parts are answered with PartFailure, and not kept.</summary>
+    public int FailParts { get; set; }
+
+    public HttpStatusCode PartFailure { get; set; } = HttpStatusCode.ServiceUnavailable;
+
+    /// <summary>The next part is kept, then its answer is lost (a dropped connection).</summary>
+    public bool LoseNextPart { get; set; }
+
+    private async Task<HttpResponseMessage> UploadSession(HttpRequestMessage request, CancellationToken cancel)
+    {
+        var url = request.RequestUri!.AbsoluteUri;
+        var range = request.Content?.Headers.ContentRange;
+        var content = request.Content is null ? null : await request.Content.ReadAsByteArrayAsync(cancel);
+        UploadRequests.Add((request.Method.Method, url, range?.ToString(), request.Content?.Headers.ContentLength,
+            request.Headers.Authorization is not null));
+        var session = Sessions.FirstOrDefault(s => s.Url == url);
+        if (session is null || session.Cancelled || session.Finished)
+            return Json(HttpStatusCode.NotFound, new JsonObject { ["error"] = new JsonObject { ["code"] = "itemNotFound", ["message"] = "no session (fake)" } });
+        JsonObject Expected() => new() { ["nextExpectedRanges"] = new JsonArray($"{session.Received.Count}-") };
+        if (request.Method == HttpMethod.Get)
+            return Json(HttpStatusCode.OK, Expected());
+        if (request.Method == HttpMethod.Delete)
+        {
+            session.Cancelled = true;
+            return new HttpResponseMessage(HttpStatusCode.NoContent);
+        }
+        if (request.Method != HttpMethod.Put || range is not { From: { } from, To: { } to, Length: { } total } || content is null)
+            return Json(HttpStatusCode.BadRequest, new JsonObject { ["error"] = "a part needs a Content-Range (fake)" });
+        if (request.Headers.Authorization is not null)
+            return Json(HttpStatusCode.Unauthorized, new JsonObject { ["error"] = "an upload URL takes no Authorization header (fake)" });
+        if (FailParts > 0)
+        {
+            FailParts--;
+            return Json(PartFailure, new JsonObject { ["error"] = new JsonObject { ["code"] = "serviceNotAvailable", ["message"] = "part failed (fake)" } });
+        }
+        if (from != session.Received.Count || to - from + 1 != content.Length)
+            return Json(HttpStatusCode.RequestedRangeNotSatisfiable, new JsonObject { ["error"] = "range not expected (fake)" });
+        session.Received.AddRange(content);
+        HttpResponseMessage answer;
+        if (session.Received.Count == total)
+        {
+            session.Finished = true;
+            var id = Files.FirstOrDefault(f => f.Value.Path == session.Path).Key ?? $"item-{Files.Count + 1}";
+            Files[id] = (session.Path, session.Received.ToArray());
+            answer = Json(HttpStatusCode.Created, new JsonObject { ["id"] = id, ["name"] = session.Path[(session.Path.LastIndexOf('/') + 1)..], ["size"] = total });
+        }
+        else
+            answer = Json(HttpStatusCode.Accepted, Expected());
+        if (LoseNextPart)
+        {
+            LoseNextPart = false;
+            throw new IOException("connection reset (fake)");
+        }
+        return answer;
+    }
+
     [GeneratedRegex(@"^/v1\.0/me/drive/items/([^/]+)(/invite)?$")]
     private static partial Regex ItemRoute();
 
@@ -399,6 +561,18 @@ public sealed partial class FakeTeams : HttpMessageHandler
             var id =Files.FirstOrDefault(f => f.Value.Path == at).Key ?? $"item-{Files.Count + 1}";
             Files[id] = (at, request.Content!.ReadAsByteArrayAsync().GetAwaiter().GetResult());
             return Json(HttpStatusCode.Created, new JsonObject { ["id"] = id, ["name"] = at[(at.LastIndexOf('/') + 1)..] });
+        }
+        if (SessionRoute().Match(path) is { Success: true } create && request.Method == HttpMethod.Post)
+        {
+            var at = create.Groups[1].Value;
+            if (UploadRefused.Contains(at[(at.LastIndexOf('/') + 1)..]))
+                return Json(HttpStatusCode.Forbidden, new JsonObject { ["error"] = "upload refused (fake)" });
+            var session = new Session { Path = at, Url = $"https://{UploadHost}/session/{Sessions.Count + 1}?tempauth=fake", Request = JsonNode.Parse(body!) };
+            Sessions.Add(session);
+            return Json(HttpStatusCode.OK, new JsonObject
+            {
+                ["uploadUrl"] = session.Url, ["expirationDateTime"] = "2026-11-18T10:30:00Z", ["nextExpectedRanges"] = new JsonArray("0-"),
+            });
         }
         if (ItemRoute().Match(path) is not { Success: true } item)
             return null;
@@ -501,6 +675,7 @@ public sealed class Env : IDisposable
             Err = Err,
             Env = Variable,
             Graph = _ => client,
+            UploadHttp = () => new HttpClient(Teams, disposeHandler: false),
             SignIn = _ => SignIns.Add("sign-in"),
             SignInFiles = _ => SignIns.Add("sign-in --files"),
             Now = () => new DateTimeOffset(2026, 11, 17, 10, 30, 0, TimeSpan.Zero),

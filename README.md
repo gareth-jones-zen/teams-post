@@ -3,7 +3,8 @@
 Posts a markdown file to a Microsoft Teams chat, reads it back to check it landed, and can edit the
 message later from the same file. It also lists the chats where someone else spoke last, replies
 in any of your chats from a file, quoting the message it answers, and posts into any of your chats
-by its id with files attached (up to 10), shared with the chat's members by name.
+by its id, or to named people (in the chat you already have with them, or a new one), with files attached (up to 10,
+up to 250 MB each), shared with the chat's members by name.
 
 ```
 teams-post post marketing 2026-11-16.md          # shows the message as it will appear; nothing is sent
@@ -18,6 +19,7 @@ teams-post reply "19:...@unq.gbl.spaces" reply.md --to 1763371234567        # pr
 teams-post reply "19:...@unq.gbl.spaces" reply.md --to 1763371234567 --yes
 teams-post post --chat "19:meeting_...@thread.v2" note.md --attach transcript.md --yes
 teams-post post --chat "19:meeting_...@thread.v2" note.md --attach summary.pdf --name "Review 2026-11-17.pdf" --attach summary.md --name "Review 2026-11-17.md"
+teams-post post --people "Paul North, jake.list@example.com" note.md --attach pack.zip --yes
 ```
 
 It's for messages someone has written and approved as a file (a team update, a reminder with
@@ -50,9 +52,15 @@ asks for each permission only when a command needs it:
 | `post --chat --yes` | `POST /chats/{chat}/messages` | **ChatMessage.Send** |
 | `post --chat` (reading) | `GET /chats/{chat}[/members]`, `GET /me`, `GET /chats/{chat}/messages/{id}` | **Chat.Read**, **User.Read** |
 | `post --chat --attach --yes` (each file) | `PUT /me/drive/root:/Microsoft Teams Chat Files/{name}:/content`, `GET /me/drive/items/{id}`, `POST /me/drive/items/{id}/invite` | **Files.ReadWrite** |
+| `post --chat --attach --yes` (a file over 4 MB) | `POST /me/drive/root:/Microsoft Teams Chat Files/{name}:/createUploadSession`, then `PUT` (each part), `GET` and `DELETE` to the session's own URL, which carries its own authorisation (no token is sent to it) | **Files.ReadWrite** |
+| `post --people` (reading) | `GET /users?$filter=...` (each person), `GET /me/chats?$expand=members`, `GET /chats/{chat}?$expand=lastMessagePreview` | **User.ReadBasic.All**, **Chat.Read** |
+| `post --people --yes` (no chat yet) | `POST /chats` | **Chat.ReadWrite** |
 
 `sign-in` asks for ChatMessage.Send, Chat.Read and User.Read. Chat.ReadWrite is asked for the first time you
-edit, because it's the only delegated permission Graph accepts for changing a chat message.
+edit, because it's the only delegated permission Graph accepts for changing a chat message; `post --people` uses it
+too to create a chat (Graph's least for that is Chat.Create, but it accepts Chat.ReadWrite, so no further permission is
+asked for). **User.ReadBasic.All** (reading people's names and addresses from the directory, the permission other
+tools use for looking people up) is asked for the first time you post with `--people`.
 **Files.ReadWrite** is asked for the first time you attach a file (at a console), or ahead of time with
 `teams-post sign-in --files`: it's the least Graph accepts for uploading to your OneDrive and sharing the file.
 Many organisations need an admin to approve one or more of these: the sign-in shows an "Approval
@@ -141,6 +149,9 @@ teams-post post <target> <file.md> --yes    post it, then read it back
 teams-post post --chat <chat id> <file.md> [--attach FILE [--name NAME]]... [--yes]
                                             the same, into any chat you're in, by its id; each --attach
                                             uploads a file and shares it with the chat's members
+teams-post post --people "NAME, NAME" <file.md> [--topic T] [--attach FILE [--name NAME]]... [--yes]
+                                            the same, to these people: in the chat with exactly them and
+                                            you (one-to-one or group), or a new one (created only on --yes)
 teams-post edit <file.md>                   show what would change in the message it was posted as
 teams-post edit <file.md> --yes             edit that message, then read it back
 teams-post show <target> [<message id>]     a message, or the newest ones (--last N, default 5, up to 50);
@@ -155,19 +166,25 @@ teams-post --version
     --id MESSAGE_ID          edit: a message by its id (with --target), when there's no record of it
     --to MESSAGE_ID          reply: quote that message, as Teams' own Reply does
     --chat CHAT_ID           post: to this chat (one you're in) instead of a target
-    --attach FILE            post --chat: attach this file (up to 4 MB); again for each file, up to 10 a post
+    --people "A, B"          post: to these people (names or email addresses, comma-separated, up to 20)
+                             instead of a target or --chat
+    --topic T                post --people: the name of a new group chat (not used if the chat exists)
+    --attach FILE            post --chat/--people: attach this file (up to 250 MB; over 4 MB it's uploaded in
+                             parts); again for each file, up to 10 a post
     --name NAME              post --attach: the name the --attach before it is uploaded and shown as
                              (default: the file's own)
-    --external               post --attach: share the files with members outside your organisation too
+    --external               post --attach: share the files with members outside your organisation too;
+                             post --people: post to guests from outside it
     --hours N                unanswered: look back N hours (1 to 744), instead of [unanswered]
     --json                   unanswered: as JSON
 ```
 
 **Exit codes:** 0 done; 1 refused or failed (a draft, a second post, a read-back that differs, an
 answer that never came, a chat you aren't in, a member outside your organisation without
-`--external`, a file to attach that's missing or over 4 MB, an upload or share that failed); 2 settings,
-arguments or sign-in (more than 10 `--attach`, a `--name` without an `--attach` before it, a name OneDrive won't
-take or two files with the same name); 3 `--attach` needs Files.ReadWrite, which no sign-in holds (nothing was
+`--external`, a file to attach that's missing or over 250 MB, an upload or share that failed, a person `--people`
+can't find or finds more than one of, a chat that couldn't be created); 2 settings, arguments or sign-in (more than 10
+`--attach`, a `--name` without an `--attach` before it, a name OneDrive won't take or two files with the same name,
+`--people` with `--chat` or a target, more than 20 people, `--topic` without `--people` or with one person); 3 `--attach` needs Files.ReadWrite, which no sign-in holds (nothing was
 uploaded or sent).
 
 ## Reading a chat: `show`
@@ -281,7 +298,15 @@ Each file, in order, is:
 
 1. **Uploaded to your OneDrive's "Microsoft Teams Chat Files" folder**, where Teams keeps the files you attach in chats,
    under its `--name` or its own name (a file there of that name is replaced, so a run that stopped part-way can be
-   run again).
+   run again). **Up to 4 MB it's one request** (Graph's simple upload). **A larger file, up to 250 MB (0.10.0), goes in
+   parts** through a Graph upload session: `createUploadSession` at the same path, replacing a file of that name in
+   the same way, then the file in 5 MiB parts (a multiple of the 320 KiB Graph requires), each a `PUT` with its
+   `Content-Range` to the session's own URL. That URL is pre-authorised, so the sign-in's token is never sent to it.
+   OneDrive's `nextExpectedRanges` says where each next part starts. A part that fails (no answer, a 5xx, a 429, a
+   408 or a 416) is tried again after 5, 10 then 20 seconds (or the `Retry-After` it asked for, up to a minute),
+   first asking the session what it already has, so a part that arrived without its answer isn't sent twice; after
+   four tries, or at once for any other refusal, the session is cancelled (`DELETE`) and nothing is posted, as for
+   any failed upload. The last part's answer is the file, used exactly as a small file's.
 2. **Shared with the chat's members by name**: a driveItem invite to each of them (their email address, or their user
    id), read-only, sign-in required and no email sent. **Never a link** that anyone, or everyone in the organisation,
    could open. Teams' own app shares a chat file with the members by itself; through Graph it has to be done
@@ -306,9 +331,11 @@ tag for each file, in order, with
 
 and it's **read back:** every file must be on the message, or it says which aren't.
 
-- **The preview** lists each file's name and size, and who they'd be shared with.
-- **Every file is checked before the first is uploaded**: each must be there and up to 4 MB (one upload), with a name
-  OneDrive takes. One that isn't stops the run with nothing uploaded or sent.
+- **The preview** lists each file's name and size (a file over 4 MB says "(uploaded in parts)"), and who they'd be
+  shared with.
+- **Every file is checked before the first is uploaded**: each must be there, readable and up to 250 MB, with a name
+  OneDrive takes. One that isn't stops the run with nothing uploaded or sent ("C:\...\big.zip is 312.4 MB: --attach takes
+  files up to 250 MB. Nothing was uploaded or sent."). The files are read as they're uploaded, not all held at once.
 - **Someone outside your organisation** (a member whose home tenant isn't yours, or with no user id) is refused, in the
   preview too, unless `--external`, which goes for all the files.
 - **Nothing is posted unless everyone who can open it has every file**: if an upload or a share fails, or a share
@@ -318,6 +345,33 @@ and it's **read back:** every file must be on the message, or it says which aren
   ..."). Running it again uploads and shares them all again, replacing them.
 - **A post with files isn't edited** by teams-post (`edit` says so): an edit replaces the body, which would take the
   files off the message. Edit it in Teams.
+
+## Posting to people: `post --people`
+
+`post --people "Paul North, Jake List" <file.md>` posts the file to those people without your needing the chat's id,
+in place of a target or `--chat`. Each is a display name or an email address, separated by commas, up to 20.
+
+- **Each person is looked up in your organisation's directory** (User.ReadBasic.All): an email address by mail or
+  sign-in name, a name matched whole and ignoring case. **Anyone unknown, or a name more than one person has, is
+  refused before anything is sent**: an unknown name suggests up to five whose name starts the same way ("Did you
+  mean: ..."); a shared one lists them all, with their addresses, to name by address instead. Naming yourself is
+  refused too. **A guest from outside the organisation** (a sign-in name with `#EXT#`) is refused unless `--external`.
+- **The chat is the one whose members are exactly you and them**: a one-to-one for one person, a group chat for
+  several (all your chats are read, with their members). A meeting chat never counts, and nor does a chat with anyone
+  else in it. If several group chats have exactly those members, the most recently active is used, and the preview
+  says so.
+- **The preview says which:** "To the existing group chat with Paul North, Jake List (chat 19:...):" or "A new group
+  chat would be created with: Paul North, Jake List.", then the message, the files and who they'd be shared with,
+  as `post --chat`. **The preview never creates anything.**
+- **With `--yes`, a chat that doesn't exist yet is created as part of the send**, after every check has passed and
+  every file is uploaded and shared, just before the message is posted, so a refusal anywhere leaves no chat behind.
+  It's a `POST /chats` of type `oneOnOne` or `group` with each of you as an `aadUserConversationMember`, an owner (a
+  guest as a guest, as Graph requires), and **no name unless `--topic`** (a group chat only; ignored, with a note, if
+  the chat exists). A refusal stops it with nothing posted, saying which files are already uploaded; a create whose
+  answer never came isn't sent again (a second run finds the chat if it was made).
+- **Recorded as `post --chat`** (target `(chat)` and the chat's id), so the same file to the same people again is
+  refused with a pointer to `edit` (or `--again`), and `edit` changes the message later from the same file.
+- **`--attach`** works exactly as with `--chat`: the files are shared with the chat's members (here, the people named).
 
 ## The markdown it understands
 
@@ -367,7 +421,7 @@ That's exactly how Teams stores an @Everyone typed by hand, so everyone in the c
   at once wait for each other, so they can't both decide a file hasn't been posted.
 - **A file is sent as a reply once per chat.** A reply is recorded the same way (target `(reply)`,
   the chat, and the quoted message as `reply_to`); a file already sent to that chat, by `reply` or
-  `post`, is refused unless `--again`. So is a `post --chat` (target `(chat)`, with the attached files' OneDrive
+  `post`, is refused unless `--again`. So is a `post --chat` or `post --people` (target `(chat)`, with the attached files' OneDrive
   items and names, in order, as the lists `attachments` and `attachment_names`; a record with a single
   `attachment` and `attachment_name` is read as a list of one).
 - **A change is never sent twice.** A post or an edit is sent again only after a 429 (refused before
@@ -400,7 +454,8 @@ dotnet publish src/TeamsPost.Console -c Release -r win-x64 -o out
 ```
 
 The tests run the real Graph client against a fake Teams (and OneDrive) behind a fake HTTP handler, which can lose
-an answer, fail a write, refuse Files.ReadWrite, refuse an upload, fail a share for someone, not resolve someone whose
-account is gone, throttle a read, hold system events (as Microsoft's documentation gives them), ignore the `Prefer`
+an answer, fail a write, refuse Files.ReadWrite, refuse an upload, take a large file in parts through an upload session
+(and fail a part, lose a part's answer or refuse it), fail a share for someone, not resolve someone whose
+account is gone, look people up in a directory, create a chat (or refuse to, or lose the answer), throttle a read, hold system events (as Microsoft's documentation gives them), ignore the `Prefer`
 header, or store a message differently from how it was sent. Nothing is ever posted, uploaded or shared for real. A tag `v*` builds and
 publishes a release.

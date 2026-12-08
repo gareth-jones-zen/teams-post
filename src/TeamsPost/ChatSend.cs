@@ -17,8 +17,10 @@ public static partial class Commands
     /// <summary>The state file's target for a post --chat (not a valid target name, so it can't clash with one).</summary>
     public const string ChatTarget = "(chat)";
 
-    /// <summary>The largest file --attach uploads (a single PUT).</summary>
-    public const long MaxAttachBytes = 4 * 1024 * 1024;
+    /// <summary>The largest file --attach uploads: 250 MB, well within OneDrive's own limit (250 GB), and enough for a
+    /// recording or a pack of documents. Up to TeamsChat.SimpleUploadBytes (4 MB) a file goes in one request; a larger
+    /// one in parts, through an upload session.</summary>
+    public const long MaxAttachBytes = 250L * 1024 * 1024;
 
     /// <summary>The most files one post carries (Teams' own limit on files per message).</summary>
     public const int MaxAttachments = 10;
@@ -36,11 +38,19 @@ public static partial class Commands
 
     private static readonly char[] BadNameCharacters = ['/', '\\', ':', '*', '?', '"', '<', '>', '|'];
 
+    /// <summary>The chat post --people creates when there's none with exactly those members: its type (oneOnOne or
+    /// group), its topic (a group's, if --topic), the signed-in person, and the people it's with.</summary>
+    public sealed record NewChat(string ChatType, string? Topic, ChatMember Me, IReadOnlyList<DirectoryUser> People);
+
+    /// <summary>heading replaces the "To ..." line (post --people says which chat, or that one would be created).
+    /// create: there's no chat yet (chatId unused); it's created once every check has passed and every file is
+    /// uploaded and shared, just before the message is posted, so a refusal anywhere leaves no chat behind.</summary>
     private static int SendInChat(Session session, string chatId, string file, string? toId, AttachRequest? attach, bool yes, bool again,
-        string recordTarget)
+        string recordTarget, string? heading = null, NewChat? create = null)
     {
         var verb = recordTarget == ReplyTarget ? "reply" : "post";
-        CheckChatId(chatId);
+        if (create is null)
+            CheckChatId(chatId);
         if (toId is not null)
             CheckMessageId(toId);
         var config = session.Config;
@@ -59,17 +69,29 @@ public static partial class Commands
 
         var chat = session.Chat();
         ChatSummary info;
-        try
+        string me;
+        IReadOnlyList<ChatMember> members;
+        if (create is null)
         {
-            info = chat.Chat(chatId);
+            try
+            {
+                info = chat.Chat(chatId);
+            }
+            catch (GraphRefusedException error) when (error.Status is 400 or 403 or 404)
+            {
+                output.WriteLine($"Not sent: {chatId} isn't a chat you can read ({error.Status}). {verb} only sends to chats you're in, not channels.");
+                return 1;
+            }
+            (me, _) = chat.Me();
+            members = chat.Members(chatId);
         }
-        catch (GraphRefusedException error) when (error.Status is 400 or 403 or 404)
+        else
         {
-            output.WriteLine($"Not sent: {chatId} isn't a chat you can read ({error.Status}). {verb} only sends to chats you're in, not channels.");
-            return 1;
+            info = new ChatSummary("", create.Topic, create.ChatType, null);
+            me = create.Me.UserId!;
+            members = [create.Me, .. create.People.Select(p => new ChatMember(p.Id, p.Name) { Email = p.Mail })];
         }
-        var (me, _) = chat.Me();
-        var members = chat.Members(chatId);
+        var where = create is null ? chatId : "(new chat)";   // for the log, until the chat exists
         var mine = members.FirstOrDefault(m => m.UserId == me);
         if (mine is null)
         {
@@ -102,7 +124,7 @@ public static partial class Commands
             }
         }
 
-        output.WriteLine($"To {title} ({ChatTypeName(info.ChatType)}, chat {chatId}):");
+        output.WriteLine(heading ?? $"To {title} ({ChatTypeName(info.ChatType)}, chat {chatId}):");
         if (quoted is not null)
             output.WriteLine($"Replying to {quoted.From ?? "?"}, {When(quoted.CreatedAt)}: \"{Trim(TextOf(quoted.Html).Replace('\n', ' '), QuotePreviewLimit)}\"");
         output.WriteLine();
@@ -113,11 +135,13 @@ public static partial class Commands
         if (attach is not null)
         {
             // Shared by name with each member, so only someone outside the organisation needs saying yes to.
-            var outside = others.Where(m => m.UserId is null || (m.TenantId is { Length: > 0 } tenant && mine.TenantId is { Length: > 0 } own
-                                                                   && !string.Equals(tenant, own, StringComparison.OrdinalIgnoreCase))).ToList();
+            var outside = create is not null
+                ? others.Where(m => create.People.Any(p => p.Id == m.UserId && p.Guest)).ToList()
+                : others.Where(m => m.UserId is null || (m.TenantId is { Length: > 0 } tenant && mine.TenantId is { Length: > 0 } own
+                                                         && !string.Equals(tenant, own, StringComparison.OrdinalIgnoreCase))).ToList();
             var it = files.Count == 1 ? "the file" : "the files";
-            foreach (var (name, content) in files)
-                output.WriteLine($"Attached: {name} ({Size(content.Length)})");
+            foreach (var each in files)
+                output.WriteLine($"Attached: {each.Name} ({Size(each.Length)})" + (each.Length > TeamsChat.SimpleUploadBytes ? " (uploaded in parts)" : ""));
             output.WriteLine($"{(files.Count == 1 ? "Uploaded" : $"All {files.Count} uploaded")} to your OneDrive ({TeamsChat.ChatFilesFolder}) and shared, "
                              + (others.Count == 0 ? "with no one (you're the only member)." : $"read-only, with {others.Count} by name: {string.Join(", ", names)}."));
             if (outside.Count > 0)
@@ -139,12 +163,13 @@ public static partial class Commands
             output.WriteLine();
         }
 
-        var earlier = session.Store.Load().Where(r => r.Chat == chatId && PostStore.SameFile(r.File, full)).ToList();
+        var earlier = create is not null ? [] : session.Store.Load().Where(r => r.Chat == chatId && PostStore.SameFile(r.File, full)).ToList();
         if (earlier.Count > 0 && !again)
         {
             var last = earlier[^1];
+            var change = last.Target == ChatTarget && last.Attachments.Count == 0 ? $"To change that message: teams-post edit \"{file}\". " : "";
             output.WriteLine(last.Landed
-                ? $"Not sent: {full} was already sent to this chat on {last.PostedAt} (message {last.Id}). To send it again anyway: add --again."
+                ? $"Not sent: {full} was already sent to this chat on {last.PostedAt} (message {last.Id}). {change}To send it again anyway: add --again."
                 : $"Not sent: {full} was sent to this chat on {last.PostedAt}, but no answer came back, so it may be there. "
                   + $"Check with: teams-post show {chatId}. To send it anyway: add --again.");
             return 1;
@@ -162,7 +187,7 @@ public static partial class Commands
             chat.RequireFiles();   // FilesConsentException (exit 3) before anything is uploaded
             // One file at a time: uploaded, then shared. The first failure stops it, nothing is posted, and it says
             // which files are already in the sender's OneDrive.
-            foreach (var (name, content) in files)
+            foreach (var (name, path, _) in files)
             {
                 DriveFile? done = null;
                 string? failure = null;
@@ -170,22 +195,22 @@ public static partial class Commands
                 {
                     try
                     {
-                        done = chat.Upload(name, content);
+                        done = chat.Upload(name, path);
                     }
-                    catch (Exception error) when (error is GraphRefusedException or DeliveryUnknownException)
+                    catch (Exception error) when (error is GraphRefusedException or DeliveryUnknownException or UploadFailedException)
                     {
-                        session.Log($"{verb} {chatId}: upload of {name} failed ({error.Message})");
+                        session.Log($"{verb} {where}: upload of {name} failed ({error.Message})");
                         failure = $"the upload of {name} failed: {error.Message}";
                     }
                     if (done is not null && others.Count > 0)
                     {
                         try
                         {
-                            failure = ShareFile(session, chat, $"{verb} {chatId}", done, others, gone);
+                            failure = ShareFile(session, chat, $"{verb} {where}", done, others, gone);
                         }
                         catch (Exception error) when (error is GraphRefusedException or DeliveryUnknownException)
                         {
-                            session.Log($"{verb} {chatId}: sharing {name} failed ({error.Message})");
+                            session.Log($"{verb} {where}: sharing {name} failed ({error.Message})");
                             failure = $"sharing {name} with the chat's members failed: {error.Message}";
                         }
                     }
@@ -194,7 +219,7 @@ public static partial class Commands
                 {
                     // Anything else (a sign-in that lapsed, an answer OneDrive shouldn't give) still stops the run as
                     // it always has, but first says what's already uploaded.
-                    session.Log($"{verb} {chatId}: attaching {name} failed ({error.GetType().Name}: {error.Message})");
+                    session.Log($"{verb} {where}: attaching {name} failed ({error.GetType().Name}: {error.Message})");
                     output.WriteLine("Nothing was posted. " + StoppedPartWay(uploaded, done));
                     throw;
                 }
@@ -209,6 +234,37 @@ public static partial class Commands
                 output.WriteLine($"Uploaded {done!.Name} and shared it with {shared} {(shared == 1 ? "person" : "people")}"
                                  + (gone.Count == 0 ? "." : $"; not shared with: {NotFound(gone)}."));
             }
+        }
+
+        if (create is not null)
+        {
+            // Every check has passed and every file is shared: only now is the chat made.
+            var kind = ChatTypeName(create.ChatType);
+            var with = string.Join(", ", create.People.Select(p => p.Name));
+            string? stopped = null;
+            try
+            {
+                chatId = chat.CreateChat(create.ChatType, create.Topic, me, create.People);
+            }
+            catch (GraphRefusedException error)
+            {
+                session.Log($"{verb} {where}: creating a {kind} with {with} refused ({error.Status})");
+                output.WriteLine($"Not sent: the {kind} couldn't be created: {error.Message}");
+                stopped = "Nothing was posted.";
+            }
+            catch (DeliveryUnknownException error)
+            {
+                session.Log($"{verb} {where}: creating a {kind} with {with}: no answer ({error.Message})");
+                output.WriteLine($"No answer from Teams creating the {kind}: {error.Message}");
+                stopped = "It may have been created, so nothing was posted; running it again posts into it if it was.";
+            }
+            if (stopped is not null)
+            {
+                output.WriteLine(stopped + (uploaded.Count == 0 ? "" : " " + StoppedPartWay(uploaded, null)));
+                return 1;
+            }
+            session.Log($"{verb}: created {kind} {chatId} with {with}");
+            output.WriteLine($"Created the {kind} with {with} (chat {chatId}).");
         }
 
         var payload = ReplyPayload(html, quoted);
@@ -340,38 +396,49 @@ public static partial class Commands
     }
 
     /// <summary>Every file to attach, read and checked before anything is uploaded: at most MaxAttachments, each one
-    /// there, up to MaxAttachBytes, with a name OneDrive takes, and no two with the same name (they'd replace each
-    /// other in the Chat Files folder). Each file's name and content, in order.</summary>
-    public static IReadOnlyList<(string Name, byte[] Content)> ReadAttachments(AttachRequest attach)
+    /// there and readable, up to MaxAttachBytes, with a name OneDrive takes, and no two with the same name (they'd
+    /// replace each other in the Chat Files folder). Each file's name, full path and size, in order; the content is
+    /// read as it's uploaded, so ten large files aren't all held in memory.</summary>
+    public static IReadOnlyList<(string Name, string Path, long Length)> ReadAttachments(AttachRequest attach)
     {
         if (attach.Files.Count > MaxAttachments)
             throw new UsageException($"{attach.Files.Count} files to attach: a post takes up to {MaxAttachments} (Teams' own limit). Nothing was uploaded or sent.");
-        var files = new List<(string Name, byte[] Content)>();
+        var files = new List<(string Name, string Path, long Length)>();
         foreach (var each in attach.Files)
         {
-            byte[] content;
+            var path = PostStore.Normalise(each.File);
+            long length;
             try
             {
-                content = File.ReadAllBytes(each.File);
+                // Opened, not just looked at, so a file that can't be read is refused now rather than part-way through.
+                using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+                length = stream.Length;
             }
             catch (Exception error) when (error is FileNotFoundException or DirectoryNotFoundException)
             {
-                throw new RefusedException($"No file to attach at {PostStore.Normalise(each.File)}. Nothing was uploaded or sent.");
+                throw new RefusedException($"No file to attach at {path}. Nothing was uploaded or sent.");
             }
-            if (content.Length > MaxAttachBytes)
-                throw new RefusedException($"{PostStore.Normalise(each.File)} is {content.Length / 1024} KB: --attach takes files up to "
+            catch (Exception error) when (error is UnauthorizedAccessException or IOException)
+            {
+                throw new RefusedException($"Can't read the file to attach at {path} ({error.Message}). Nothing was uploaded or sent.");
+            }
+            if (length > MaxAttachBytes)
+                throw new RefusedException($"{path} is {Size(length)}: --attach takes files up to "
                                            + $"{MaxAttachBytes / 1024 / 1024} MB. Nothing was uploaded or sent.");
             var name = each.Name ?? Path.GetFileName(each.File);
             if (name.Trim().Length == 0 || name.IndexOfAny(BadNameCharacters) >= 0 || name.EndsWith('.'))
                 throw new UsageException($"'{name}' can't be a file's name in OneDrive (no / \\ : * ? \" < > |, and not ending in a dot).");
             if (files.Any(f => string.Equals(f.Name, name, StringComparison.OrdinalIgnoreCase)))
                 throw new UsageException($"Two files to attach would both be named '{name}', and OneDrive would keep only one: name one with --name.");
-            files.Add((name, content));
+            files.Add((name, path, length));
         }
         return files;
     }
 
-    private static string Size(long bytes) => bytes < 1024 ? $"{bytes} bytes" : $"{(bytes + 1023) / 1024} KB";
+    private static string Size(long bytes) =>
+        bytes < 1024 ? $"{bytes} bytes"
+        : bytes < 1024 * 1024 ? $"{(bytes + 1023) / 1024} KB"
+        : string.Create(System.Globalization.CultureInfo.InvariantCulture, $"{bytes / 1024.0 / 1024:0.0} MB");
 
     /// <summary>After an upload or a share failed part-way: which files are now in the sender's OneDrive (and which of
     /// those are shared), so a second run isn't made blindly. A second run uploads them again, replacing them.</summary>

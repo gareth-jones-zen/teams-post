@@ -25,6 +25,10 @@ public sealed class CliHost
     public Func<Config, string?> FilesPermission { get; init; } = config =>
         Cli.GraphFor(config).ExplainMissing(TeamsChat.FileScopes, TeamsChat.FilesContext)?.Message;
 
+    /// <summary>The HTTP client for an upload session's own, pre-authenticated URL (post --attach, a file over 4 MB),
+    /// which never gets the sign-in's token; null: TeamsChat's own. Tests give their fake.</summary>
+    public Func<HttpClient?> UploadHttp { get; init; } = () => null;
+
     public Func<DateTimeOffset> Now { get; init; } = () => DateTimeOffset.Now;
     public Action<TimeSpan> Wait { get; init; } = wait => Thread.Sleep(wait);
 
@@ -63,6 +67,9 @@ public static class Cli
         "    teams-post post --chat <chat id> <file.md> [--attach FILE [--name NAME]]... [--yes]\n" +
         "                                                the same, into any chat you're in, by its id; each --attach\n" +
         "                                                uploads a file and shares it with the chat's members\n" +
+        "    teams-post post --people \"NAME, NAME\" <file.md> [--topic T] [--attach FILE [--name NAME]]... [--yes]\n" +
+        "                                                the same, to these people: in the chat with exactly them and\n" +
+        "                                                you (one-to-one or group), or a new one (created only on --yes)\n" +
         "    teams-post edit <file.md>                   show what would change in the message it was posted as\n" +
         "    teams-post edit <file.md> --yes             edit that message, then read it back\n" +
         "    teams-post show <target> [<message id>]     a message, or the newest ones (--last N, default 5);\n" +
@@ -75,11 +82,16 @@ public static class Cli
         "        --id MESSAGE_ID          edit: a message by its id (with --target), when there's no record\n" +
         "        --to MESSAGE_ID          reply: quote that message, as Teams' own Reply does\n" +
         "        --chat CHAT_ID           post: to this chat (one you're in) instead of a target\n" +
-        "        --attach FILE            post --chat: attach this file (up to 4 MB), shared with the chat's members by name;\n" +
-        "                                 again for each file, up to 10 a post\n" +
+        "        --people \"A, B\"          post: to these people (names or email addresses, comma-separated, up to 20)\n" +
+        "                                 instead of a target or --chat\n" +
+        "        --topic T                post --people: the name of a new group chat (not used if the chat exists)\n" +
+        "        --attach FILE            post --chat/--people: attach this file (up to 250 MB; over 4 MB it's uploaded in\n" +
+        "                                 parts), shared with the chat's members by name; again for each file,\n" +
+        "                                 up to 10 a post\n" +
         "        --name NAME              post --attach: the name the --attach before it is uploaded and shown as\n" +
         "                                 (default: the file's own)\n" +
-        "        --external               post --attach: share the files with members outside your organisation too\n" +
+        "        --external               post --attach: share the files with members outside your organisation too;\n" +
+        "                                 post --people: post to guests from outside it\n" +
         "        --hours N                unanswered: look back N hours (default: [unanswered], else 48)\n" +
         "        --json                   unanswered: as JSON\n\n" +
         "options:\n" +
@@ -100,7 +112,8 @@ public static class Cli
         public bool Yes, Again, Json, External, Files;
         public List<AttachFile> Attach = [];
         public int? Hours;
-        public string? Chat, To;
+        public string? Chat, To, Topic;
+        public List<string>? People;
         public string? Target, File, Id;
         public int Last = 5;
     }
@@ -184,7 +197,7 @@ public static class Cli
             var session = new Session
             {
                 Config = config,
-                Chat = () => new TeamsChat(graph ??= host.Graph(config)),
+                Chat = () => new TeamsChat(graph ??= host.Graph(config), host.UploadHttp(), host.Wait),
                 Out = host.Out,
                 Log = log,
                 Now = host.Now,
@@ -196,6 +209,8 @@ public static class Cli
             Func<int>? read = options.Command switch
             {
                 "show" => () => TeamsPost.Commands.Show(session, options.Target!, options.Id, options.Last),
+                "post" when !options.Yes && options.People is not null =>
+                    () => TeamsPost.Commands.PostToPeople(session, options.People, options.Topic, options.File!, attach, options.External, false, options.Again),
                 "post" when !options.Yes && options.Chat is not null =>
                     () => TeamsPost.Commands.PostToChat(session, options.Chat, options.File!, attach, false, options.Again),
                 "post" when !options.Yes => () => TeamsPost.Commands.Post(session, options.Target!, options.File!, false, options.Again),
@@ -230,6 +245,8 @@ public static class Cli
             {
                 return options.Command switch
                 {
+                    "post" when options.People is not null =>
+                        TeamsPost.Commands.PostToPeople(session, options.People, options.Topic, options.File!, attach, options.External, true, options.Again),
                     "post" when options.Chat is not null => TeamsPost.Commands.PostToChat(session, options.Chat, options.File!, attach, true, options.Again),
                     "post" => TeamsPost.Commands.Post(session, options.Target!, options.File!, true, options.Again),
                     "reply" => TeamsPost.Commands.Reply(session, options.Chat!, options.File!, options.To, true, options.Again),
@@ -332,6 +349,19 @@ public static class Cli
                 case ("post", "--chat"):
                     options.Chat = Value(name, ref i, arg);
                     break;
+                case ("post", "--people"):
+                    var list = Value(name, ref i, arg).Split(',').Select(p => p.Trim()).ToList();
+                    if (list.Any(p => p.Length == 0))
+                        throw new ArgumentsException("argument --people: a name or email address between each comma (\"Paul North, jake.list@example.com\")");
+                    if (list.Count > TeamsPost.Commands.MaxPeople)
+                        throw new ArgumentsException($"argument --people: up to {TeamsPost.Commands.MaxPeople} people");
+                    options.People = list;
+                    break;
+                case ("post", "--topic"):
+                    options.Topic = Value(name, ref i, arg);
+                    if (options.Topic.Trim().Length == 0)
+                        throw new ArgumentsException("argument --topic: expected a name");
+                    break;
                 case ("post", "--attach"):
                     options.Attach.Add(new AttachFile(Value(name, ref i, arg), null));
                     if (options.Attach.Count > TeamsPost.Commands.MaxAttachments)
@@ -388,12 +418,25 @@ public static class Cli
 
         switch (options.Command)
         {
+            case "post" when options.People is not null:
+                if (options.Chat is not null)
+                    throw new ArgumentsException("argument --people: not with --chat (one or the other)");
+                if (positional.Count > 1)
+                    throw new ArgumentsException("argument --people: not with a target (post --people \"A, B\" <file.md>)");
+                if (options.Topic is not null && options.People.Count == 1)
+                    throw new ArgumentsException("argument --topic: a one-to-one chat has no name; --topic goes with two or more --people");
+                options.File = Take("file");
+                break;
             case "post" when options.Chat is not null:
+                if (options.Topic is not null)
+                    throw new ArgumentsException("argument --topic: goes with --people");
                 options.File = Take("file");
                 break;
             case "post":
+                if (options.Topic is not null)
+                    throw new ArgumentsException("argument --topic: goes with --people");
                 if (options.Attach.Count > 0 || options.External)
-                    throw new ArgumentsException("--attach, --name and --external go with --chat <chat id>");
+                    throw new ArgumentsException("--attach, --name and --external go with --chat <chat id> or --people");
                 options.Target = Take("target, file");
                 options.File = Take("file");
                 break;
@@ -412,8 +455,8 @@ public static class Cli
         }
         if (positional.Count > 0)
             throw new ArgumentsException($"unrecognized arguments: {string.Join(" ", positional)}");
-        if (options.Attach.Count == 0 && options.External)
-            throw new ArgumentsException("--external goes with --attach");
+        if (options.Attach.Count == 0 && options.External && options.People is null)
+            throw new ArgumentsException("--external goes with --attach or --people");
         return options;
     }
 }

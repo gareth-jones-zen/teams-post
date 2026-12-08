@@ -266,10 +266,12 @@ public class ChatPostTests
         Assert.Contains("No file to attach at", env.Err.ToString());
         Assert.Contains("missing.md", env.Err.ToString());
 
-        // the third is too big: the same
-        File.WriteAllBytes(env.Combine("big.bin"), new byte[Commands.MaxAttachBytes + 1]);
+        // the third is over the cap (250 MB; made sparse, so nothing is written): the same
+        using (var big = File.Create(env.Combine("big.bin")))
+            big.SetLength(Commands.MaxAttachBytes + 1);
         Assert.Equal(1, env.Run(["post", "--chat", Chat, env.MessageFile, .. AttachArgs(a, b, env.Combine("big.bin")), "--yes"]));
-        Assert.Contains("up to 4 MB", env.Err.ToString());
+        Assert.Contains("big.bin is 250.0 MB: --attach takes files up to 250 MB. Nothing was uploaded or sent.", env.Err.ToString());
+        Assert.Empty(env.Teams.Sessions);
 
         Assert.Equal(0, env.Teams.Writes);
         Assert.Empty(env.Teams.Files);
@@ -404,6 +406,162 @@ public class ChatPostTests
         Assert.Equal(["item-9"], saved["attachments"]!.AsArray().Select(n => (string?)n).ToList());
         Assert.Null(saved["attachment"]);
         Assert.Equal(["transcript.md"], Assert.Single(env.Records).AttachmentNames);
+    }
+
+    // ---------------------------------------------------------------- a file over 4 MB, in parts (0.10.0)
+
+    private const int Part = TeamsChat.UploadPartBytes;   // 5 MiB
+
+    /// <summary>A file of this many bytes beside the message, its content not all the same, so a part out of place shows.</summary>
+    private static (string Path, byte[] Content) Large(Env env, string name, int bytes)
+    {
+        var content = new byte[bytes];
+        new Random(bytes).NextBytes(content);
+        File.WriteAllBytes(env.Combine(name), content);
+        return (env.Combine(name), content);
+    }
+
+    private static List<string?> PartRanges(Env env) =>
+        env.Teams.UploadRequests.Where(r => r.Method == "PUT").Select(r => r.Range).ToList();
+
+    [Fact]
+    public void A_file_over_4_MB_is_previewed_as_uploaded_in_parts_and_nothing_is_sent()
+    {
+        using var env = Scene();
+        var (big, _) = Large(env, "recording.zip", 10_700_000);
+        Assert.Equal(0, env.Run(["post", "--chat", Chat, env.MessageFile, .. AttachArgs(Files(env, "a.pdf")[0], big)]));
+        var lines = env.Out.ToString().Split('\n').Select(l => l.TrimEnd('\r')).ToList();
+        Assert.Equal(["Attached: a.pdf (17 bytes)", "Attached: recording.zip (10.2 MB) (uploaded in parts)"],
+            lines.Where(l => l.StartsWith("Attached:", StringComparison.Ordinal)).ToList());
+        Assert.Equal(0, env.Teams.Writes);
+        Assert.Empty(env.Teams.Sessions);
+        Assert.Empty(env.Teams.UploadRequests);
+    }
+
+    [Fact]
+    public void A_file_of_exactly_4_MB_still_goes_in_one_request()
+    {
+        using var env = Scene();
+        var (file, content) = Large(env, "four.bin", (int)TeamsChat.SimpleUploadBytes);
+        Assert.Equal(0, env.Run("post", "--chat", Chat, env.MessageFile, "--attach", file, "--yes"));
+        Assert.Contains(env.Teams.Requests, r => r is { Method: "PUT", Url: "/v1.0/me/drive/root:/Microsoft Teams Chat Files/four.bin:/content" });
+        Assert.Empty(env.Teams.Sessions);
+        Assert.Equal(content, env.Teams.Files["item-1"].Content);
+    }
+
+    [Fact]
+    public void A_file_over_4_MB_goes_through_an_upload_session_in_parts_without_the_token_and_is_posted_as_any_other()
+    {
+        using var env = Scene();
+        var small = Files(env, "a.pdf")[0];
+        var (big, content) = Large(env, "recording.zip", 2 * Part + 1_000_000);   // two whole parts and a short one
+        Assert.Equal(0, env.Run(["post", "--chat", Chat, env.MessageFile, .. AttachArgs(small, big), "--yes"]));
+
+        // the small file one PUT as before; the large one a session at the same path, replacing a file of that name
+        var session = Assert.Single(env.Teams.Sessions);
+        Assert.Equal("Microsoft Teams Chat Files/recording.zip", session.Path);
+        Assert.Equal("replace", (string?)session.Request!["item"]!["@microsoft.graph.conflictBehavior"]);
+        Assert.True(session.Finished);
+        var writes = env.Teams.Requests.Where(r => r.Method is "PUT" or "POST").Select(r => (r.Method, r.Url)).ToList();
+        Assert.Equal([
+            ("PUT", "/v1.0/me/drive/root:/Microsoft Teams Chat Files/a.pdf:/content"),
+            ("POST", "/v1.0/me/drive/items/item-1/invite"),
+            ("POST", "/v1.0/me/drive/root:/Microsoft Teams Chat Files/recording.zip:/createUploadSession"),
+            ("PUT", session.Url),
+            ("PUT", session.Url),
+            ("PUT", session.Url),
+            ("POST", "/v1.0/me/drive/items/item-2/invite"),
+            ("POST", $"/v1.0/chats/{Chat}/messages"),
+        ], writes);
+
+        // parts of 5 MiB (a multiple of 320 KiB), each with its Content-Range, never with the Authorization header
+        Assert.Equal(0, Part % (320 * 1024));
+        var total = content.Length;
+        Assert.Equal([$"bytes 0-{Part - 1}/{total}", $"bytes {Part}-{2 * Part - 1}/{total}", $"bytes {2 * Part}-{total - 1}/{total}"], PartRanges(env));
+        Assert.Equal([Part, Part, 1_000_000L], env.Teams.UploadRequests.Select(r => r.Length ?? -1).ToList());
+        Assert.All(env.Teams.UploadRequests, r => Assert.False(r.Authorised));
+        Assert.Equal(content, env.Teams.Files["item-2"].Content);
+
+        // then exactly as a small file: shared, attached by its item, read back, recorded
+        Assert.Equal(["alex.example@example.com", "sam.sample@example.com"], SharedWith(env, "item-2"));
+        Assert.Equal(["a.pdf", "recording.zip"], Posted(env)["attachments"]!.AsArray().Select(a => (string?)a!["name"]).ToList());
+        Assert.Contains("Uploaded recording.zip and shared it with 2 people.", env.Out.ToString());
+        Assert.Contains("Read back OK.", env.Out.ToString());
+        Assert.Equal(["item-1", "item-2"], Assert.Single(env.Records).Attachments);
+        Assert.Empty(env.Waits);
+    }
+
+    [Fact]
+    public void A_part_that_fails_is_tried_again_after_a_wait_and_the_upload_goes_on()
+    {
+        using var env = Scene();
+        var (big, content) = Large(env, "recording.zip", Part + 100);
+        env.Teams.FailParts = 2;   // the first part: 503 twice, then accepted
+        Assert.Equal(0, env.Run("post", "--chat", Chat, env.MessageFile, "--attach", big, "--yes"));
+        Assert.Equal([$"bytes 0-{Part - 1}/{Part + 100}", $"bytes 0-{Part - 1}/{Part + 100}", $"bytes 0-{Part - 1}/{Part + 100}",
+            $"bytes {Part}-{Part + 99}/{Part + 100}"], PartRanges(env));
+        Assert.Equal([TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(10)], env.Waits);
+        // before each try again, the session is asked what it already has
+        Assert.Equal(2, env.Teams.UploadRequests.Count(r => r.Method == "GET"));
+        Assert.All(env.Teams.UploadRequests, r => Assert.False(r.Authorised));
+        Assert.Equal(content, env.Teams.Files["item-1"].Content);
+        Assert.Single(env.Teams.Messages);
+        Assert.Contains("Read back OK.", env.Out.ToString());
+    }
+
+    [Fact]
+    public void A_part_whose_answer_was_lost_isnt_sent_again_when_the_session_already_has_it()
+    {
+        using var env = Scene();
+        var (big, content) = Large(env, "recording.zip", Part + 100);
+        env.Teams.LoseNextPart = true;   // the first part is kept, but its answer never comes
+        Assert.Equal(0, env.Run("post", "--chat", Chat, env.MessageFile, "--attach", big, "--yes"));
+        // nextExpectedRanges says the first part is there: the next part follows it
+        Assert.Equal([$"bytes 0-{Part - 1}/{Part + 100}", $"bytes {Part}-{Part + 99}/{Part + 100}"], PartRanges(env));
+        Assert.Equal(content, env.Teams.Files["item-1"].Content);
+        Assert.Single(env.Teams.Messages);
+    }
+
+    [Fact]
+    public void A_part_that_fails_every_try_cancels_the_session_and_posts_nothing()
+    {
+        using var env = Scene();
+        var small = Files(env, "a.pdf")[0];
+        var (big, _) = Large(env, "recording.zip", Part + 100);
+        env.Teams.FailParts = TeamsChat.UploadPartTries;
+        Assert.Equal(1, env.Run(["post", "--chat", Chat, env.MessageFile, .. AttachArgs(small, big), "--yes"]));
+
+        Assert.Equal(TeamsChat.UploadPartTries, PartRanges(env).Count);
+        Assert.Equal([TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(10), TimeSpan.FromSeconds(20)], env.Waits);
+        var session = Assert.Single(env.Teams.Sessions);
+        Assert.True(session.Cancelled);
+        Assert.Equal(("DELETE", session.Url), env.Teams.UploadRequests.Select(r => (r.Method, r.Url)).Last());
+        Assert.All(env.Teams.UploadRequests, r => Assert.False(r.Authorised));
+
+        var output = env.Out.ToString();
+        Assert.Contains($"Not sent: the upload of recording.zip failed: Part 0-{Part - 1} of recording.zip failed {TeamsChat.UploadPartTries} times", output);
+        Assert.Contains("the upload was cancelled.", output);
+        Assert.Contains("Nothing was posted. Already uploaded to your OneDrive (Microsoft Teams Chat Files): a.pdf, shared with the chat's members.", output);
+        Assert.Empty(env.Teams.Messages);
+        Assert.Empty(env.Records);
+        Assert.Equal(["Microsoft Teams Chat Files/a.pdf"], env.Teams.Files.Values.Select(f => f.Path).ToList());
+        Assert.Contains("upload of recording.zip failed", Log(env));
+    }
+
+    [Fact]
+    public void A_part_refused_outright_cancels_the_session_at_once()
+    {
+        using var env = Scene();
+        var (big, _) = Large(env, "recording.zip", Part + 100);
+        env.Teams.FailParts = 1;
+        env.Teams.PartFailure = System.Net.HttpStatusCode.BadRequest;
+        Assert.Equal(1, env.Run("post", "--chat", Chat, env.MessageFile, "--attach", big, "--yes"));
+        Assert.Single(PartRanges(env));
+        Assert.Empty(env.Waits);
+        Assert.True(Assert.Single(env.Teams.Sessions).Cancelled);
+        Assert.Contains($"Not sent: the upload of recording.zip failed: OneDrive refused part 0-{Part - 1} of recording.zip (400", env.Out.ToString());
+        Assert.Empty(env.Teams.Messages);
+        Assert.Empty(env.Teams.Files);
     }
 
     // ---------------------------------------------------------------- a member whose account is gone (2 Dec 2026)
