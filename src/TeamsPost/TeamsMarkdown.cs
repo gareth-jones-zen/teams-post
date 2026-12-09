@@ -12,7 +12,8 @@ public sealed class RefusedException(string message) : Exception(message);
 /// - "- " or "* " bullets are a list, "1. " a numbered list; two spaces of indent nest one level (a tab counts as
 ///   two); an indented line under a bullet that isn't a bullet carries on that bullet; a blank line between bullets
 ///   doesn't end the list, a plain line does;
-/// - inline: **bold**, *italic* or _italic_, `code`, [text](https://...); a bare URL is left as text (Teams links it);
+/// - inline: **bold**, *italic* or _italic_, `code`, [text](https://...); a bare URL or &lt;https://...&gt; is a link
+///   (Teams links a URL only when someone types it, not in a message posted through Graph);
 /// - everything else is HTML-escaped, so it shows as typed.</summary>
 public static partial class TeamsMarkdown
 {
@@ -25,9 +26,10 @@ public static partial class TeamsMarkdown
     [GeneratedRegex(@"^#{1,6} +(.*?)( +#+)? *$", RegexOptions.CultureInvariant)]
     private static partial Regex Heading();
 
-    // 1 code; 2, 3 link text and url; 4 bold; 5 *italic*; 6 _italic_.
-    [GeneratedRegex(@"`([^`]+)`|\[([^\]]+)\]\(([^)\s]+)\)|\*\*(?!\s)(.+?)(?<!\s)\*\*|(?<![\w*])\*(?![\s*])(.+?)(?<![\s*])\*(?![\w*])|(?<![\w_])_(?![\s_])(.+?)(?<![\s_])_(?![\w_])",
-        RegexOptions.CultureInvariant)]
+    // 1 code; 2, 3 link text and url; 4 bold; 5 *italic*; 6 _italic_; 7 <https://...>; 8 a bare URL. A URL starts
+    // before any _ or * inside it, so it's matched whole rather than read as italic.
+    [GeneratedRegex(@"`([^`]+)`|\[([^\]]+)\]\(([^)\s]+)\)|\*\*(?!\s)(.+?)(?<!\s)\*\*|(?<![\w*])\*(?![\s*])(.+?)(?<![\s*])\*(?![\w*])|(?<![\w_])_(?![\s_])(.+?)(?<![\s_])_(?![\w_])|<(https?://[^\s<>]+)>|(?<![\w/@.:-])(https?://[^\s<>]+)",
+        RegexOptions.CultureInvariant | RegexOptions.IgnoreCase)]
     private static partial Regex InlinePattern();
 
     /// <summary>The message part of a file's text: refused if it holds the draft marker (anywhere, frontmatter
@@ -126,8 +128,9 @@ public static partial class TeamsMarkdown
         return indent.Append(line, i, line.Length - i).ToString();
     }
 
-    /// <summary>One line's inline markup as HTML, everything else escaped.</summary>
-    public static string Inline(string text)
+    /// <summary>One line's inline markup as HTML, everything else escaped. Inside a link's text (inLink), a URL
+    /// stays text, as a link can't hold another.</summary>
+    public static string Inline(string text, bool inLink = false)
     {
         var html = new StringBuilder();
         var at = 0;
@@ -142,16 +145,55 @@ public static partial class TeamsMarkdown
                 var url = m.Groups[3].Value;
                 if (url.StartsWith("https://", StringComparison.OrdinalIgnoreCase) || url.StartsWith("http://", StringComparison.OrdinalIgnoreCase)
                     || url.StartsWith("mailto:", StringComparison.OrdinalIgnoreCase))
-                    html.Append("<a href=\"").Append(Escape(url, attribute: true)).Append("\">").Append(Inline(m.Groups[2].Value)).Append("</a>");
+                    html.Append("<a href=\"").Append(Escape(url, attribute: true)).Append("\">").Append(Inline(m.Groups[2].Value, inLink: true)).Append("</a>");
                 else
                     html.Append(Escape(m.Value));   // not a web link: shown as typed
             }
+            else if (inLink && (m.Groups[7].Success || m.Groups[8].Success))
+                html.Append(Escape(m.Value));
+            else if (m.Groups[7].Success)
+                html.Append(Link(m.Groups[7].Value));
+            else if (m.Groups[8].Success)
+            {
+                // Graph posts the HTML as sent: Teams links a URL only when someone types it, so a bare URL is
+                // made a link here. Punctuation ending the sentence isn't part of it.
+                var (url, tail) = TrimUrl(m.Groups[8].Value);
+                html.Append(Link(url)).Append(Escape(tail));
+            }
             else if (m.Groups[4].Success)
-                html.Append("<strong>").Append(Inline(m.Groups[4].Value)).Append("</strong>");
+                html.Append("<strong>").Append(Inline(m.Groups[4].Value, inLink)).Append("</strong>");
             else
-                html.Append("<em>").Append(Inline(m.Groups[5].Success ? m.Groups[5].Value : m.Groups[6].Value)).Append("</em>");
+                html.Append("<em>").Append(Inline(m.Groups[5].Success ? m.Groups[5].Value : m.Groups[6].Value, inLink)).Append("</em>");
         }
         return html.Append(Escape(text[at..])).ToString();
+    }
+
+    private static string Link(string url) =>
+        "<a href=\"" + Escape(url, attribute: true) + "\">" + Escape(url) + "</a>";
+
+    /// <summary>A bare URL without the punctuation that ends its sentence: trailing . , ; : ! ? ' " always, and a
+    /// closing ) or ] only when the URL doesn't open one (so a Wikipedia-style "(disambiguation)" stays).</summary>
+    public static (string Url, string Tail) TrimUrl(string url)
+    {
+        var end = url.Length;
+        while (end > 0)
+        {
+            var c = url[end - 1];
+            if (c is '.' or ',' or ';' or ':' or '!' or '?' or '\'' or '"')
+                end--;
+            else if (c is ')' or ']')
+            {
+                var open = c == ')' ? '(' : '[';
+                var part = url[..end];
+                if (part.Count(x => x == open) < part.Count(x => x == c))
+                    end--;
+                else
+                    break;
+            }
+            else
+                break;
+        }
+        return (url[..end], url[end..]);
     }
 
     public static string Escape(string text, bool attribute = false)

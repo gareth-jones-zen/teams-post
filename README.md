@@ -399,7 +399,7 @@ A deliberate small subset, so what you see in the file is what the chat shows:
 | An indented line under a bullet that isn't a bullet | Carries on that bullet |
 | `**bold**`, `*italic*` or `_italic_`, `` `code` `` | Bold, italic, code |
 | `[text](https://...)` | A link (`http`, `https` and `mailto` only; anything else shows as typed) |
-| A bare URL | Left as text: Teams makes it a link |
+| A bare URL, or `<https://...>` | A link, the URL as its text (punctuation ending the sentence left out). Teams links a URL only when someone types it, not in a message posted through Graph |
 
 - **Everything else is HTML-escaped**, so `<`, `>` and `&` show as typed.
 - A blank line between bullets doesn't end the list; a line of plain text does. Switching between
