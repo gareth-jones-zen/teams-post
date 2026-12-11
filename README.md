@@ -317,7 +317,8 @@ Each file, in order, is:
    408 or a 416) is tried again after 5, 10 then 20 seconds (or the `Retry-After` it asked for, up to a minute),
    first asking the session what it already has, so a part that arrived without its answer isn't sent twice; after
    four tries, or at once for any other refusal, the session is cancelled (`DELETE`) and nothing is posted, as for
-   any failed upload. The last part's answer is the file, used exactly as a small file's.
+   any failed upload. The last part's answer is the file, used exactly as a small file's. The upload is
+   background-tools-lib's `DriveUpload` (0.10.3: the same code, moved there so claude-headless uploads the same way).
 2. **Shared with the chat's members by name**: a driveItem invite to each of them (their email address, or their user
    id), read-only, sign-in required and no email sent. **Never a link** that anyone, or everyone in the organisation,
    could open. Teams' own app shares a chat file with the members by itself; through Graph it has to be done
