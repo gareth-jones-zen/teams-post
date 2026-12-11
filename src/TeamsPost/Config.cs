@@ -118,11 +118,23 @@ public sealed partial class Config
         "# [unanswered]\n" +
         "# hours = 48                        # how far back; or working_days = 2 (Monday to Friday), not both\n" +
         "# skip_chats = []                   # chat ids, or regular expressions matched against a chat's name\n" +
-        "# skip_senders = []                 # display names (case ignored) or user ids\n";
+        "# skip_senders = []                 # display names (case ignored) or user ids\n" +
+        "\n" +
+        "# What `quiet` looks at: your own asks in chats with no reply (all optional; it reads only).\n" +
+        "# [quiet]\n" +
+        "# min_working_days = 2              # quiet for at least this long (Monday to Friday)\n" +
+        "# max_working_days = 15             # and asked no longer ago than this\n" +
+        "# require_signal = true             # a \"?\", a request phrase or an @mention, or it isn't an ask\n" +
+        "# max_recipients = 3                # more people asked than this is a crowd, not an ask\n" +
+        "# external = false                  # asks of people outside your organisation\n" +
+        "# request_phrases = [...]           # regular expressions (case ignored); see the README for the defaults\n" +
+        "# skip_phrases = [...]              # an FYI: \"no need to reply\", \"nothing needed\", ...\n" +
+        "# personnel_patterns = [...]        # a match keeps the text out: review, performance, sickness, ...\n" +
+        "# never_terms = []                  # need-to-know terms: a match keeps the text out too\n";
 
     /// <summary>Every top-level setting: the strict check's list, and what a base file may supply.</summary>
     public static readonly string[] KnownKeys =
-        ["login_hint", "tenant", "msal_cache", "state_file", "log_file", "draft_marker", "strip_frontmatter", "lookup_scope", "target", "unanswered",
+        ["login_hint", "tenant", "msal_cache", "state_file", "log_file", "draft_marker", "strip_frontmatter", "lookup_scope", "target", "unanswered", "quiet",
          Settling.SettingName];
 
     private static readonly string[] TopKeys = KnownKeys;
@@ -147,6 +159,9 @@ public sealed partial class Config
     public string LookupScope { get; init; } = DefaultLookupScope;
     public IReadOnlyDictionary<string, Target> Targets { get; init; } = new Dictionary<string, Target>();
     public UnansweredSettings Unanswered { get; init; } = new();
+
+    /// <summary>[quiet]: what `quiet` counts as an ask of yours with no reply (0.11.0).</summary>
+    public QuietSettings Quiet { get; init; } = new();
 
     /// <summary>settle_minutes (usually from the base): how long after a wake or logon a read's network, sign-in or
     /// file-lock failure is retried quietly (0.7.0); 0 turns it off.</summary>
@@ -265,6 +280,7 @@ public sealed partial class Config
                 : DefaultLookupScope,
             Targets = targets,
             Unanswered = raw.TryGetValue("unanswered", out var u) ? ReadUnanswered(full, u) : new UnansweredSettings(),
+            Quiet = raw.TryGetValue("quiet", out var q) ? ReadQuiet(full, q) : new QuietSettings(),
             SettleMinutes = settleMinutes,
         };
     }
@@ -322,6 +338,69 @@ public sealed partial class Config
             WorkingDays = days,
             SkipChats = skipChats,
             SkipSenders = Strings("skip_senders"),
+        };
+    }
+
+    private static readonly string[] QuietKeys =
+        ["min_working_days", "max_working_days", "require_signal", "max_recipients", "external", "request_phrases",
+         "skip_phrases", "personnel_patterns", "never_terms"];
+
+    private static QuietSettings ReadQuiet(string file, object? value)
+    {
+        var where = $"{file}: [quiet]";
+        if (value is not TomlTable table)
+            throw new UsageException($"{where} must be a table.");
+        foreach (var key in table.Keys)
+            if (!QuietKeys.Contains(key))
+                throw new UsageException($"{where}: unknown setting '{key}' (known: {string.Join(", ", QuietKeys)}).");
+        var d = new QuietSettings();
+        int Count(string key, int min, int max, int fallback)
+        {
+            if (!table.TryGetValue(key, out var v))
+                return fallback;
+            return v is long n && n >= min && n <= max
+                ? (int)n
+                : throw new UsageException($"{where}: {key} must be a whole number from {min} to {max}, not {Describe(v)}.");
+        }
+        bool Flag(string key, bool fallback) =>
+            !table.TryGetValue(key, out var v) ? fallback
+            : v is bool b ? b
+            : throw new UsageException($"{where}: {key} must be true or false, not {Describe(v)}.");
+        IReadOnlyList<Regex> Patterns(string key, IReadOnlyList<Regex> fallback)
+        {
+            if (!table.TryGetValue(key, out var v))
+                return fallback;
+            if (v is not TomlArray array || array.Any(item => item is not string { Length: > 0 }))
+                throw new UsageException($"{where}: {key} must be a list of regular expressions, [\"...\", \"...\"].");
+            var patterns = new List<Regex>();
+            foreach (var text in array.Cast<string>())
+            {
+                try
+                {
+                    patterns.Add(QuietSettings.Pattern(text));
+                }
+                catch (ArgumentException error)
+                {
+                    throw new UsageException($"{where}: {key} \"{text}\" isn't a regular expression: {error.Message}");
+                }
+            }
+            return patterns;
+        }
+        var min = Count("min_working_days", 1, QuietSettings.MaxDays, d.MinWorkingDays);
+        var max = Count("max_working_days", 1, QuietSettings.MaxDays, d.MaxWorkingDays);
+        if (min > max)
+            throw new UsageException($"{where}: min_working_days ({min}) is more than max_working_days ({max}).");
+        return new QuietSettings
+        {
+            MinWorkingDays = min,
+            MaxWorkingDays = max,
+            RequireSignal = Flag("require_signal", d.RequireSignal),
+            MaxRecipients = Count("max_recipients", 1, 50, d.MaxRecipients),
+            External = Flag("external", d.External),
+            RequestPhrases = Patterns("request_phrases", d.RequestPhrases),
+            SkipPhrases = Patterns("skip_phrases", d.SkipPhrases),
+            PersonnelPatterns = Patterns("personnel_patterns", d.PersonnelPatterns),
+            NeverTerms = Patterns("never_terms", d.NeverTerms),
         };
     }
 

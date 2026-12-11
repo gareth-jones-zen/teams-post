@@ -1,7 +1,8 @@
 # teams-post
 
 Posts a markdown file to a Microsoft Teams chat, reads it back to check it landed, and can edit the
-message later from the same file. It also lists the chats where someone else spoke last, replies
+message later from the same file. It also lists the chats where someone else spoke last, and your own
+asks in chats that have had no reply (`quiet`), replies
 in any of your chats from a file, quoting the message it answers, and posts into any of your chats
 by its id, or to named people (in the chat you already have with them, or a new one), with files attached (up to 10,
 up to 250 MB each), shared with the chat's members by name.
@@ -15,6 +16,7 @@ teams-post edit 2026-11-16.md                    # shows what would change in th
 teams-post edit 2026-11-16.md --yes
 teams-post show marketing --last 3
 teams-post unanswered --hours 72                 # chats waiting on you (reads only)
+teams-post quiet --json                          # your asks with no reply for 2+ working days (reads only)
 teams-post reply "19:...@unq.gbl.spaces" reply.md --to 1763371234567        # preview
 teams-post reply "19:...@unq.gbl.spaces" reply.md --to 1763371234567 --yes
 teams-post post --chat "19:meeting_...@thread.v2" note.md --attach transcript.md --yes
@@ -47,8 +49,8 @@ asks for each permission only when a command needs it:
 | `post --yes`, `edit`, `show` (reading) | `GET /chats/{chat}/messages[/{id}]` | **Chat.Read** (or Chat.ReadWrite) |
 | `edit --yes` | `PATCH /chats/{chat}/messages/{id}` | **Chat.ReadWrite** |
 | `reply --yes` | `POST /chats/{chat}/messages` | **ChatMessage.Send** |
-| `unanswered`, `reply` (reading) | `GET /me/chats`, `GET /chats/{chat}[/members]`, `GET /chats/{chat}/messages` | **Chat.Read** |
-| `unanswered`, `reply` (who you are) | `GET /me` | **User.Read** |
+| `unanswered`, `quiet`, `reply` (reading) | `GET /me/chats`, `GET /chats/{chat}[/members]`, `GET /chats/{chat}/messages` | **Chat.Read** |
+| `unanswered`, `quiet`, `reply` (who you are) | `GET /me` | **User.Read** |
 | `post --chat --yes` | `POST /chats/{chat}/messages` | **ChatMessage.Send** |
 | `post --chat` (reading) | `GET /chats/{chat}[/members]`, `GET /me`, `GET /chats/{chat}/messages/{id}` | **Chat.Read**, **User.Read** |
 | `post --chat --attach --yes` (each file) | `PUT /me/drive/root:/Microsoft Teams Chat Files/{name}:/content`, `GET /me/drive/items/{id}`, `POST /me/drive/items/{id}/invite` | **Files.ReadWrite** |
@@ -123,6 +125,17 @@ hours = 48                          # how far back (the default); or
 skip_chats = ["19:...@thread.v2", "^Team .* General$"]   # chat ids, or regular expressions (case ignored)
                                     # matched against the chat's name: its topic, or the other person's name
 skip_senders = ["Workflows", "Some Person"]              # display names (case ignored) or user ids
+
+[quiet]                             # optional: what `quiet` counts as an ask of yours with no reply
+min_working_days = 2                # quiet for at least this many working days (the default)
+max_working_days = 15               # and asked no more than this many back (the default; up to 60)
+require_signal = true               # no "?", request phrase or @mention: not an ask
+max_recipients = 3                  # more people asked than this is a crowd, not an ask
+external = false                    # asks of people outside your organisation are left out
+request_phrases = ['\bcan you\b', '\bplease\b']        # replaces the defaults (below)
+skip_phrases = ['^\s*fyi\b', '\bno need to reply\b']  # an FYI: left out
+personnel_patterns = ['\breview', '\bsalary\b']       # a match keeps the text out (replaces the defaults)
+never_terms = ['\bsome code name\b']                    # a match keeps the text out too (none by default)
 ```
 
 `working_days` keeps a Monday morning from missing Friday afternoon: counted back from now, a
@@ -136,7 +149,7 @@ Paths may use `~` and `%VARIABLES%`; a relative path is relative to the settings
 not something silently ignored.
 
 **`settle_minutes`** (0 to 60, default 5; 0 turns it off): for that long after the laptop wakes or you log on, a
-read (`show`, `unanswered`, and every preview without `--yes`) that fails on the network, the sign-in, a file
+read (`show`, `unanswered`, `quiet`, and every preview without `--yes`) that fails on the network, the sign-in, a file
 another program has open or Graph throttling (a 429 that outlasted Graph's own tries; 0.8.0) is tried again after 15 seconds, then every 30 seconds, with a `settle:` line on the console
 and in the log; once the window has passed, a failure is reported as usual, with "(also failing since 08:44, just
 after waking)". **A post, edit or reply with `--yes` is never retried**: one that failed part-way may already have
@@ -168,6 +181,7 @@ teams-post edit <file.md> --yes             edit that message, then read it back
 teams-post show <target> [<message id>]     a message, or the newest ones (--last N, default 5, up to 50);
                                             a chat id works in place of a target
 teams-post unanswered [--hours N] [--json]  chats where someone else spoke last (reads only)
+teams-post quiet [--json] [--replied]       your own asks in chats with no reply yet (reads only)
 teams-post reply <chat id> <file.md>        show the reply that would be sent (sends nothing)
 teams-post reply <chat id> <file.md> --yes  send it into that chat, then read it back
 teams-post --version
@@ -187,7 +201,11 @@ teams-post --version
     --external               post --attach: share the files with members outside your organisation too;
                              post --people: post to guests from outside it
     --hours N                unanswered: look back N hours (1 to 744), instead of [unanswered]
-    --json                   unanswered: as JSON
+    --json                   unanswered, quiet: as JSON
+    --min-working-days N     quiet: asked at least N working days ago (1 to 60; default [quiet], else 2)
+    --max-working-days N     quiet: and no more than N (1 to 60; default [quiet], else 15)
+    --days-off DATES         quiet: these days (YYYY-MM-DD, comma-separated) aren't working days
+    --replied                quiet: also the asks in the window that have had a reply, marked
 ```
 
 **Exit codes:** 0 done; 1 refused or failed (a draft, a second post, a read-back that differs, an
@@ -266,6 +284,69 @@ Design review  (group chat; mentionsYou)
 `chatType`, `flags` {`direct`, `mentionsYou`, `question`}, `replyTo`, `lastAt`, `since` (how many
 messages since yours) and `messages` [{`id`, `from`, `created`, `text`}]), and `unreadable` (chats
 whose messages couldn't be read).
+
+## Your asks with no reply: `quiet`
+
+The inverse of `unanswered`: your one-to-one, group and meeting chats where the newest message a person wrote is
+**yours**, and it's an ask that no one has answered for at least `min_working_days` (2) and at most
+`max_working_days` (15) working days back. It reads only and never posts. It doesn't decide what's a real ask: it
+lists the likely ones, with the reasons, for an assistant to judge and propose as waiting-fors.
+
+- **Working days** are Monday to Friday, counted back from now at the same time of day; `--days-off` names others
+  that don't count (bank holidays, your leave), which teams-post can't see itself.
+- **Your ask** is your run of messages since another person last spoke (its newest message is the ask's id). A
+  later message from anyone else in the chat is a reply, so the chat drops out (`--replied` keeps it, marked).
+  System events, apps and bots, deleted messages and `[unanswered]`'s `skip_senders` don't count, as in
+  `unanswered`; `skip_chats` leaves a chat out.
+- **Who was asked:** in a one-to-one, the other person; in a group chat, only the people you @mentioned or named
+  (their full name, or their first name as written: "Sam, could you..."), and nothing if no one was; in a meeting
+  chat, only the people you @mentioned. An @everyone, or more people than `max_recipients` (3), is a crowd and left
+  out; so is anyone outside your organisation unless `external = true`.
+- **An ask** needs a signal (unless `require_signal = false`): a `?` outside links and quoted messages, a request
+  phrase (`request_phrases`; by default can you, could you, would you, please, let me know, any update, when can,
+  by Friday, by tomorrow / end of the week, by the 20th), or an @mention. An FYI (`skip_phrases`; by default a
+  message starting "FYI", "for info", "no action", "no need to reply", "nothing needed") and a thanks of under 15
+  words with no question are left out.
+- **Personnel and need-to-know threads keep their text out:** a match of `personnel_patterns` (by default review,
+  performance, sick, absence, disciplinary, grievance, salary, pay, health, family) or `never_terms` in the text or
+  the chat's name marks it `sensitive`, and its `text` is null (the text output says it isn't shown). The same holds
+  for a contact's text.
+- **Contact since:** any message from an asked person in another chat after the ask is attached (`contact_since`):
+  they may have answered there. Chats whose newest message is someone else's aren't read in full (unless
+  `--replied`), so only that newest message counts from them.
+
+```
+Asked between Tue 27 Oct 10:30 and Fri 13 Nov 10:30 (2 to 15 working days back): 2 asks of yours with no reply.
+
+Alex Example  (one-to-one; direct, question, request: can you)
+  asked Alex Example, Wed 11 Nov 09:00 (4 working days quiet)
+  chat 19:..._...@unq.gbl.spaces
+  message 1762851600000
+    morning
+    Can you send the figures?
+...
+Left out: crowd (@everyone) 1; external 1; no ask signal 2; no one @mentioned or named 1; not quiet long enough yet 1
+```
+
+`--json` gives one object: `channel` ("chat"), `now`, `since` and `until` (the window), `window`, `days_off`,
+`candidates` (oldest ask first), `contacts`, `excluded` (a count per reason, no content) and `unreadable`. Each
+candidate has:
+
+| Field | |
+|---|---|
+| `channel`, `key` | "chat", and `<chat id>/<message id>`: the ask's key (a new message of yours makes a new one) |
+| `chat`, `message`, `messages`, `link` | the chat; the ask's (newest) message id; all of the run's, oldest first; a Teams link to it |
+| `title`, `chat_type` | the chat's topic, or the other person's name; oneOnOne, group or meeting |
+| `asked`, `first_asked`, `working_days_quiet` | when the ask (and the run's first message) was sent; whole working days since |
+| `who` | the people asked: [{`name`, `email`, `user_id`, `external`}] |
+| `external`, `flags`, `signals` | anyone outside; {`direct`, `mentions` (names), `question`}; e.g. ["question", "request: can you", "mention"] |
+| `sensitive`, `text` | the run as plain text, oldest first, the newest kept within 1,500 characters; null when sensitive |
+| `replied`, `replied_by_other`, `reply` | with `--replied`: whether someone answered, whether it was someone not asked, and the first answer {`from`, `user_id`, `when`, `message`, `link`, `by_asked`} |
+| `contact_since` | [{`channel`, `when`, `link`, `chat`, `chat_type`, `message`, `text` (300 characters, or null)}] |
+
+`contacts` lists each person's newest message to you in each chat in the window (one-to-one and group chats, and
+meeting chats where they @mentioned you), newest first, in the same shape with `who` {`name`, `user_id`}, so mail
+asks can be joined against chats.
 
 ## Replying in a chat: `reply`
 
@@ -427,7 +508,7 @@ That's exactly how Teams stores an @Everyone typed by hand, so everyone in the c
 
 - **Preview by default.** Without `--yes`, `post` and `reply` show where it's going and the message
   as plain text (what the chat will show), and `edit` a line diff of the message in Teams against
-  the file. Nothing is sent. `unanswered` and `show` only read.
+  the file. Nothing is sent. `unanswered`, `quiet` and `show` only read.
 - **A file is posted once per target.** Every post is recorded in the state file (the file's full
   path, target, chat, message id, created time and a SHA-256 of the HTML sent). Posting the same file
   to the same target again is refused, with a pointer to `edit`; `--again` posts it anyway. Two runs

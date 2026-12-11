@@ -60,7 +60,7 @@ public static class Cli
     public const string Prog = "teams-post";
 
     private const string Usage =
-        "usage: teams-post [-h] [--version] [--config CONFIG] {config,sign-in,post,edit,show,unanswered,reply} ...";
+        "usage: teams-post [-h] [--version] [--config CONFIG] {config,sign-in,post,edit,show,unanswered,quiet,reply} ...";
 
     // Explicit "\n" throughout (a raw literal would take the .cs file's line endings).
     public const string Help =
@@ -85,6 +85,7 @@ public static class Cli
         "    teams-post show <target> [<message id>]     a message, or the newest ones (--last N, default 5);\n" +
         "                                                a chat id works in place of a target\n" +
         "    teams-post unanswered [--hours N] [--json]  chats where someone else spoke last (reads only)\n" +
+        "    teams-post quiet [--json] [--replied]       your own asks in chats with no reply yet (reads only)\n" +
         "    teams-post reply <chat id> <file.md>        show the reply that would be sent (sends nothing)\n" +
         "    teams-post reply <chat id> <file.md> --yes  send it into that chat, then read it back\n\n" +
         "        --again                  post, reply: send a file that has already been sent there\n" +
@@ -103,14 +104,18 @@ public static class Cli
         "        --external               post --attach: share the files with members outside your organisation too;\n" +
         "                                 post --people: post to guests from outside it\n" +
         "        --hours N                unanswered: look back N hours (default: [unanswered], else 48)\n" +
-        "        --json                   unanswered: as JSON\n\n" +
+        "        --json                   unanswered, quiet: as JSON\n" +
+        "        --min-working-days N     quiet: asked at least N working days ago (default: [quiet], else 2)\n" +
+        "        --max-working-days N     quiet: and no more than N (default: [quiet], else 15; up to 60)\n" +
+        "        --days-off DATES         quiet: these days (YYYY-MM-DD, comma-separated) aren't working days\n" +
+        "        --replied                quiet: also the asks in the window that have had a reply, marked\n\n" +
         "options:\n" +
         "  -h, --help       show this help message and exit\n" +
         "  --version        show program's version number and exit\n" +
         "  --config CONFIG  settings file (default %APPDATA%\\teams-post\\config.toml)\n\n" +
         "exit codes: 0 done; 1 refused or failed; 2 settings, arguments or sign-in; 3 --attach needs Files.ReadWrite\n";
 
-    private static readonly string[] Commands = ["config", "sign-in", "post", "edit", "show", "unanswered", "reply"];
+    private static readonly string[] Commands = ["config", "sign-in", "post", "edit", "show", "unanswered", "quiet", "reply"];
 
     public static string Version =>
         typeof(Cli).Assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion ?? "0.0.0";
@@ -119,7 +124,9 @@ public static class Cli
     {
         public string? Config;
         public string Command = "";
-        public bool Yes, Again, Json, External, Files, Lookup;
+        public bool Yes, Again, Json, External, Files, Lookup, Replied;
+        public int? MinDays, MaxDays;
+        public List<DateOnly>? DaysOff;
         public List<AttachFile> Attach = [];
         public int? Hours;
         public string? Chat, To, Topic;
@@ -259,6 +266,8 @@ public static class Cli
                 "post" when !options.Yes => () => TeamsPost.Commands.Post(session, options.Target!, options.File!, false, options.Again),
                 "edit" when !options.Yes => () => TeamsPost.Commands.Edit(session, options.File!, false, options.Target, options.Id),
                 "unanswered" => () => TeamsPost.Commands.Unanswered(session, options.Hours, options.Json),
+                "quiet" => () => TeamsPost.Commands.Quiet(session,
+                    new TeamsPost.Commands.QuietOptions(options.MinDays, options.MaxDays, options.DaysOff, options.Replied, options.Json)),
                 "reply" when !options.Yes =>
                     () => TeamsPost.Commands.Reply(session, options.Chat!, options.File!, options.To, false, options.Again),
                 _ => null,
@@ -428,7 +437,25 @@ public static class Cli
                 case ("sign-in", "--people"):
                     options.Lookup = true;
                     break;
-                case ("unanswered", "--json"):
+                case ("quiet", "--replied"):
+                    options.Replied = true;
+                    break;
+                case ("quiet", "--min-working-days"):
+                    options.MinDays = Days(name, Value(name, ref i, arg));
+                    break;
+                case ("quiet", "--max-working-days"):
+                    options.MaxDays = Days(name, Value(name, ref i, arg));
+                    break;
+                case ("quiet", "--days-off"):
+                    var daysOff = new List<DateOnly>();
+                    foreach (var part in Value(name, ref i, arg).Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries))
+                        daysOff.Add(DateOnly.TryParseExact(part, "yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture,
+                            System.Globalization.DateTimeStyles.None, out var day)
+                            ? day
+                            : throw new ArgumentsException($"argument --days-off: expected dates as YYYY-MM-DD, comma-separated, not '{part}'"));
+                    options.DaysOff = [.. (options.DaysOff ?? []), .. daysOff];
+                    break;
+                case ("unanswered" or "quiet", "--json"):
                     options.Json = true;
                     break;
                 case ("unanswered", "--hours"):
@@ -452,6 +479,12 @@ public static class Cli
                     break;
             }
         }
+
+        static int Days(string name, string text) =>
+            int.TryParse(text, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var days)
+            && days is >= 1 and <= QuietSettings.MaxDays
+                ? days
+                : throw new ArgumentsException($"argument {name}: expected a number from 1 to {QuietSettings.MaxDays}, not '{text}'");
 
         string Take(string what)
         {
