@@ -36,6 +36,24 @@ public class SettingsTests
     }
 
     [Fact]
+    public void Without_the_write_doors_settings_nothing_is_paused_and_every_chat_is_external()
+    {
+        var config = Load("[target.t]\nchat = \"19:x@thread.v2\"\n");
+        Assert.Null(config.PauseFile);
+        Assert.Null(config.JournalFile);
+        Assert.Null(config.Review);
+        Assert.Empty(config.OrgDomains);
+    }
+
+    [Theory]
+    [InlineData("org_domains = \"example.com\"\n", "org_domains must be a list of domains")]
+    [InlineData("org_domains = [\"me@example.com\"]\n", "org_domains must be a list of domains")]
+    [InlineData("pause_file = 5\n", "pause_file must be a string")]
+    [InlineData("[review]\nsource = \"x\"\n", "needs file")]
+    [InlineData("[review]\nfile = \"r.json\"\nfolder = \"x\"\n", "isn't a [review] setting")]
+    public void The_write_doors_settings_are_checked(string toml, string expected) => Assert.Contains(expected, Refused(toml));
+
+    [Fact]
     public void An_unknown_top_level_key_is_named() =>
         Assert.Contains("unknown setting 'draftmarker'", Refused("draftmarker = \"x\"\n"));
 

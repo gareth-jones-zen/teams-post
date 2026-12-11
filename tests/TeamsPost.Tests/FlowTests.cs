@@ -13,7 +13,8 @@ public class PostTests
     {
         using var env = new Env();
         Assert.Equal(0, env.Run("post", "marketing", env.MessageFile));
-        Assert.Empty(env.Teams.Requests);
+        // only the chat's members are read, for the outbound guard (internal or external)
+        Assert.Equal([("GET", $"/v1.0/chats/{Env.Marketing}/members")], env.Teams.Requests.Select(r => (r.Method, r.Url)).ToList());
         Assert.Empty(env.Records);
         var output = env.Out.ToString();
         Assert.Contains($"To marketing (chat {Env.Marketing}):", output);
@@ -35,7 +36,8 @@ public class PostTests
         Assert.Null(body["mentions"]);
         var message = Assert.Single(env.Teams.Messages);
         Assert.Contains(env.Teams.Requests, r => r.Method == "GET" && r.Url.EndsWith("/messages/" + message.Id, StringComparison.Ordinal));
-        Assert.Equal(["ChatMessage.Send"], env.Teams.Scopes[0]);
+        Assert.Equal(["Chat.Read"], env.Teams.Scopes[0]);   // the members, for the outbound guard
+        Assert.Equal(["ChatMessage.Send"], env.Teams.Scopes[1]);
         Assert.Equal(["Chat.Read"], env.Teams.Scopes[^1]);
 
         var record = Assert.Single(env.Records);
@@ -154,7 +156,7 @@ public class PostTests
         env.Teams.FailNextRead = HttpStatusCode.ServiceUnavailable;
         Assert.Equal(0, env.Run("post", "marketing", env.MessageFile, "--yes"));
         Assert.Equal(1, env.Teams.Writes);
-        Assert.Equal(2, env.Teams.Requests.Count(r => r.Method == "GET"));
+        Assert.Equal(2, env.Teams.Requests.Count(r => r.Method == "GET" && r.Url.Contains("/messages/", StringComparison.Ordinal)));
         Assert.Contains("Read back OK.", env.Out.ToString());
     }
 

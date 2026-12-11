@@ -3,9 +3,10 @@ using M365Graph;
 
 namespace TeamsPost;
 
-/// <summary>One file to attach (--attach FILE, with the --name after it): the file, and the name it's uploaded and
-/// shown as (null: its own name).</summary>
-public sealed record AttachFile(string File, string? Name);
+/// <summary>One file to attach (--attach FILE, with the --name and --source after it): the file, the name it's uploaded
+/// and shown as (null: its own name), and the file it was made from (null: none), which the outbound guard reads in
+/// place of one it can't read, such as a PDF made from markdown.</summary>
+public sealed record AttachFile(string File, string? Name, string? Source = null);
 
 /// <summary>The files to attach to a post (post --chat --attach, up to MaxAttachments), and whether people outside
 /// the organisation may be given them.</summary>
@@ -55,10 +56,11 @@ public static partial class Commands
         if (toId is not null)
             CheckMessageId(toId);
         var config = session.Config;
-        string html;
+        string markdown, html;
         try
         {
-            html = TeamsMarkdown.ToHtml(TeamsMarkdown.MessageText(File.ReadAllText(file), file, config.DraftMarker, config.StripFrontmatter));
+            markdown = TeamsMarkdown.MessageText(File.ReadAllText(file), file, config.DraftMarker, config.StripFrontmatter);
+            html = TeamsMarkdown.ToHtml(markdown);
         }
         catch (Exception error) when (error is FileNotFoundException or DirectoryNotFoundException)
         {
@@ -175,12 +177,41 @@ public static partial class Commands
                   + $"Check with: teams-post show {chatId}. To send it anyway: add --again.");
             return 1;
         }
+        BackgroundTools.Outbound.OutboundMessage Guarded() => session.Gate!.Message(title, others, markdown, file, GuardFiles(attach));   // everyone but the sender
         if (!yes)
-        {
-            output.WriteLine($"Nothing has been sent. Run again with --yes to send this {verb}.");
-            return 0;
-        }
+            return Previewed(session, session.Gate is null ? null : Guarded, verb, $"Nothing has been sent. Run again with --yes to send this {verb}.");
 
+        // The door, once, before the first write (an upload, a new chat, the message): held is exit 2, nothing sent.
+        var pass = session.Gate?.Check(Guarded(), verb);
+        if (pass is { Go: false })
+            return Held(session, pass);
+        pass?.Say(output);
+        try
+        {
+            return Send(session, chatId, toId, attach, recordTarget, create, verb, full, files, chat, info, me, others, where, html, quoted);
+        }
+        finally
+        {
+            // Anything uploaded, shared, created or posted may have reached someone: the overrides are journalled.
+            pass?.Sent();
+        }
+    }
+
+    /// <summary>The attached files as the outbound guard reads them: each by its name as uploaded, its path, and the
+    /// file it was made from (--source).</summary>
+    private static IReadOnlyList<BackgroundTools.Outbound.OutboundFile> GuardFiles(AttachRequest? attach) =>
+        attach is null ? [] : attach.Files.Select(f => new BackgroundTools.Outbound.OutboundFile
+        {
+            Name = f.Name ?? Path.GetFileName(f.File),
+            Path = PostStore.Normalise(f.File),
+            Source = f.Source is null ? null : PostStore.Normalise(f.Source),
+        }).ToList();
+
+    private static int Send(Session session, string chatId, string? toId, AttachRequest? attach, string recordTarget, NewChat? create,
+        string verb, string full, IReadOnlyList<(string Name, string Path, long Length)> files, TeamsChat chat, ChatSummary info, string me,
+        List<ChatMember> others, string where, string html, ChatMessage? quoted)
+    {
+        var output = session.Out;
         var uploaded = new List<DriveFile>();
         var gone = new List<ChatMember>();   // members whose account Graph can't find: skipped for every file
         if (attach is not null)
@@ -426,6 +457,8 @@ public static partial class Commands
             if (length > MaxAttachBytes)
                 throw new RefusedException($"{path} is {Size(length)}: --attach takes files up to "
                                            + $"{MaxAttachBytes / 1024 / 1024} MB. Nothing was uploaded or sent.");
+            if (each.Source is { } source && !File.Exists(PostStore.Normalise(source)))
+                throw new RefusedException($"No file at {PostStore.Normalise(source)} (--source for {each.File}). Nothing was uploaded or sent.");
             var name = each.Name ?? Path.GetFileName(each.File);
             if (name.Trim().Length == 0 || name.IndexOfAny(BadNameCharacters) >= 0 || name.EndsWith('.'))
                 throw new UsageException($"'{name}' can't be a file's name in OneDrive (no / \\ : * ? \" < > |, and not ending in a dot).");

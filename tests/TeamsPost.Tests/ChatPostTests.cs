@@ -198,11 +198,20 @@ public class ChatPostTests
     private static string[] Files(Env env, params string[] names)
     {
         foreach (var name in names)
+        {
             File.WriteAllText(env.Combine(name), $"content of {name}\n");
+            if (name.EndsWith(".pdf", StringComparison.Ordinal))
+                File.WriteAllText(env.Combine(name + ".md"), $"the markdown {name} was made from\n");   // what the outbound guard reads
+        }
         return names.Select(n => env.Combine(n)).ToArray();
     }
 
-    private static string[] AttachArgs(params string[] files) => files.SelectMany(f => new[] { "--attach", f }).ToArray();
+    /// <summary>Each file as --attach, and a PDF's source (--source) after it, as a caller that made the PDF gives it.</summary>
+    private static string[] AttachArgs(params string[] files) =>
+        files.SelectMany(f => f.EndsWith(".pdf", StringComparison.Ordinal) ? new[] { "--attach", f, "--source", f + ".md" } : ["--attach", f]).ToArray();
+
+    /// <summary>A file the outbound guard can't read (a zip, a .bin) is held unless it's allowed, by hand, on this send.</summary>
+    private static string[] AllowUnread(params string[] names) => names.SelectMany(n => new[] { "--allow", "unread:" + n }).ToArray();
 
     [Fact]
     public void Each_name_pairs_with_the_attach_before_it_and_a_file_without_one_keeps_its_own()
@@ -211,7 +220,7 @@ public class ChatPostTests
         var (a, b, c) = (env.Combine("a.pdf"), env.Combine("b.md"), env.Combine("c.txt"));
         Files(env, "a.pdf", "b.md", "c.txt");
         Assert.Equal(0, env.Run("post", "--chat", Chat, env.MessageFile,
-            "--attach", a, "--name", "Review.pdf", "--attach", b, "--attach", c, "--name=Notes.txt"));
+            "--attach", a, "--name", "Review.pdf", "--source", a + ".md", "--attach", b, "--attach", c, "--name=Notes.txt"));
         var lines = env.Out.ToString().Split('\n').Select(l => l.TrimEnd('\r')).ToList();
         Assert.Equal(["Attached: Review.pdf (17 bytes)", "Attached: b.md (16 bytes)", "Attached: Notes.txt (17 bytes)"],
             lines.Where(l => l.StartsWith("Attached:", StringComparison.Ordinal)).ToList());
@@ -284,7 +293,7 @@ public class ChatPostTests
     {
         using var env = Scene();
         var files = Files(env, "a.pdf", "b.md", "c.txt");
-        Assert.Equal(0, env.Run(["post", "--chat", Chat, env.MessageFile, "--attach", files[0], "--name", "Review.pdf", "--attach", files[1], "--attach", files[2], "--yes"]));
+        Assert.Equal(0, env.Run(["post", "--chat", Chat, env.MessageFile, "--attach", files[0], "--name", "Review.pdf", "--source", files[0] + ".md", "--attach", files[1], "--attach", files[2], "--yes"]));
 
         // each file uploaded then shared, in order, then one message
         var writes = env.Teams.Requests.Where(r => r.Method is "PUT" or "POST").Select(r => (r.Method, r.Url)).ToList();
@@ -429,7 +438,10 @@ public class ChatPostTests
     {
         using var env = Scene();
         var (big, _) = Large(env, "recording.zip", 10_700_000);
-        Assert.Equal(0, env.Run(["post", "--chat", Chat, env.MessageFile, .. AttachArgs(Files(env, "a.pdf")[0], big)]));
+        // a zip is a file the outbound guard can't read: the preview says --yes would hold it (exit 2)
+        Assert.Equal(2, env.Run(["post", "--chat", Chat, env.MessageFile, .. AttachArgs(Files(env, "a.pdf")[0], big)]));
+        Assert.Contains("unread:recording.zip", env.Out.ToString());
+        Assert.Contains("with --yes this post would be held", env.Out.ToString());
         var lines = env.Out.ToString().Split('\n').Select(l => l.TrimEnd('\r')).ToList();
         Assert.Equal(["Attached: a.pdf (17 bytes)", "Attached: recording.zip (10.2 MB) (uploaded in parts)"],
             lines.Where(l => l.StartsWith("Attached:", StringComparison.Ordinal)).ToList());
@@ -443,7 +455,7 @@ public class ChatPostTests
     {
         using var env = Scene();
         var (file, content) = Large(env, "four.bin", (int)TeamsChat.SimpleUploadBytes);
-        Assert.Equal(0, env.Run("post", "--chat", Chat, env.MessageFile, "--attach", file, "--yes"));
+        Assert.Equal(0, env.Run(["post", "--chat", Chat, env.MessageFile, "--attach", file, .. AllowUnread("four.bin"), "--yes"]));
         Assert.Contains(env.Teams.Requests, r => r is { Method: "PUT", Url: "/v1.0/me/drive/root:/Microsoft Teams Chat Files/four.bin:/content" });
         Assert.Empty(env.Teams.Sessions);
         Assert.Equal(content, env.Teams.Files["item-1"].Content);
@@ -455,7 +467,7 @@ public class ChatPostTests
         using var env = Scene();
         var small = Files(env, "a.pdf")[0];
         var (big, content) = Large(env, "recording.zip", 2 * Part + 1_000_000);   // two whole parts and a short one
-        Assert.Equal(0, env.Run(["post", "--chat", Chat, env.MessageFile, .. AttachArgs(small, big), "--yes"]));
+        Assert.Equal(0, env.Run(["post", "--chat", Chat, env.MessageFile, .. AttachArgs(small, big), .. AllowUnread("recording.zip"), "--yes"]));
 
         // the small file one PUT as before; the large one a session at the same path, replacing a file of that name
         var session = Assert.Single(env.Teams.Sessions);
@@ -497,7 +509,7 @@ public class ChatPostTests
         using var env = Scene();
         var (big, content) = Large(env, "recording.zip", Part + 100);
         env.Teams.FailParts = 2;   // the first part: 503 twice, then accepted
-        Assert.Equal(0, env.Run("post", "--chat", Chat, env.MessageFile, "--attach", big, "--yes"));
+        Assert.Equal(0, env.Run(["post", "--chat", Chat, env.MessageFile, "--attach", big, .. AllowUnread("recording.zip"), "--yes"]));
         Assert.Equal([$"bytes 0-{Part - 1}/{Part + 100}", $"bytes 0-{Part - 1}/{Part + 100}", $"bytes 0-{Part - 1}/{Part + 100}",
             $"bytes {Part}-{Part + 99}/{Part + 100}"], PartRanges(env));
         Assert.Equal([TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(10)], env.Waits);
@@ -515,7 +527,7 @@ public class ChatPostTests
         using var env = Scene();
         var (big, content) = Large(env, "recording.zip", Part + 100);
         env.Teams.LoseNextPart = true;   // the first part is kept, but its answer never comes
-        Assert.Equal(0, env.Run("post", "--chat", Chat, env.MessageFile, "--attach", big, "--yes"));
+        Assert.Equal(0, env.Run(["post", "--chat", Chat, env.MessageFile, "--attach", big, .. AllowUnread("recording.zip"), "--yes"]));
         // nextExpectedRanges says the first part is there: the next part follows it
         Assert.Equal([$"bytes 0-{Part - 1}/{Part + 100}", $"bytes {Part}-{Part + 99}/{Part + 100}"], PartRanges(env));
         Assert.Equal(content, env.Teams.Files["item-1"].Content);
@@ -529,7 +541,7 @@ public class ChatPostTests
         var small = Files(env, "a.pdf")[0];
         var (big, _) = Large(env, "recording.zip", Part + 100);
         env.Teams.FailParts = TeamsChat.UploadPartTries;
-        Assert.Equal(1, env.Run(["post", "--chat", Chat, env.MessageFile, .. AttachArgs(small, big), "--yes"]));
+        Assert.Equal(1, env.Run(["post", "--chat", Chat, env.MessageFile, .. AttachArgs(small, big), .. AllowUnread("recording.zip"), "--yes"]));
 
         Assert.Equal(TeamsChat.UploadPartTries, PartRanges(env).Count);
         Assert.Equal([TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(10), TimeSpan.FromSeconds(20)], env.Waits);
@@ -555,7 +567,7 @@ public class ChatPostTests
         var (big, _) = Large(env, "recording.zip", Part + 100);
         env.Teams.FailParts = 1;
         env.Teams.PartFailure = System.Net.HttpStatusCode.BadRequest;
-        Assert.Equal(1, env.Run("post", "--chat", Chat, env.MessageFile, "--attach", big, "--yes"));
+        Assert.Equal(1, env.Run(["post", "--chat", Chat, env.MessageFile, "--attach", big, .. AllowUnread("recording.zip"), "--yes"]));
         Assert.Single(PartRanges(env));
         Assert.Empty(env.Waits);
         Assert.True(Assert.Single(env.Teams.Sessions).Cancelled);

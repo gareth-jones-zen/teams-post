@@ -14,6 +14,13 @@ public sealed class Session
     public Func<DateTimeOffset> Now { get; init; } = () => DateTimeOffset.Now;
     public Action<TimeSpan> Wait { get; init; } = wait => Thread.Sleep(wait);
 
+    /// <summary>Where a held send says why (standard error).</summary>
+    public TextWriter? Err { get; init; }
+
+    /// <summary>The write door for post, reply and edit (0.12.0): the pause and the outbound guard. Null for the
+    /// commands that only read.</summary>
+    public SendGate? Gate { get; init; }
+
     public PostStore Store => new(Config.StateFile);
 }
 
@@ -44,7 +51,10 @@ public static partial class Commands
     }
 
     /// <summary>The file's message, as HTML for the target. Throws RefusedException (a draft, or nothing in it).</summary>
-    public static string HtmlOf(Config config, string file, Target target)
+    public static string HtmlOf(Config config, string file, Target target) => MessageOf(config, file, target).Html;
+
+    /// <summary>The file's message: its markdown (what the outbound guard reads) and its HTML for the target.</summary>
+    public static (string Markdown, string Html) MessageOf(Config config, string file, Target target)
     {
         string text;
         try
@@ -56,8 +66,40 @@ public static partial class Commands
             throw new RefusedException($"No file at {PostStore.Normalise(file)}.");
         }
         var markdown = TeamsMarkdown.MessageText(text, file, config.DraftMarker, config.StripFrontmatter);
-        return TeamsMarkdown.HtmlFor(markdown, target.Mention);
+        return (markdown, TeamsMarkdown.HtmlFor(markdown, target.Mention));
     }
+
+    /// <summary>The end of a preview: nothing sent, and (with the write door) what --yes would meet. 0, or 2 when
+    /// --yes would be held.</summary>
+    private static int Previewed(Session session, Func<BackgroundTools.Outbound.OutboundMessage>? message, string what, string nothingSent)
+    {
+        if (session.Gate is { } gate && message is not null && gate.WouldHold(message(), session.Out))
+        {
+            session.Out.WriteLine($"Nothing has been sent, and with --yes this {what} would be held (above).");
+            return BackgroundTools.WriteDoor.WriteDoor.ExitHeld;
+        }
+        session.Out.WriteLine(nothingSent);
+        return 0;
+    }
+
+    /// <summary>A chat's members for the outbound guard, or null (unknown, so external) when they can't be read.</summary>
+    private static IReadOnlyList<ChatMember>? MembersFor(Session session, Func<TeamsChat> chat, string chatId)
+    {
+        if (session.Gate is null)
+            return null;
+        try
+        {
+            return chat().Members(chatId);
+        }
+        catch (GraphRefusedException error)
+        {
+            session.Log($"members of {chatId} unreadable ({error.Status}): the outbound guard counts the chat as external");
+            return null;
+        }
+    }
+
+    /// <summary>A held send: why, on standard error, and exit 2 (nothing sent).</summary>
+    private static int Held(Session session, BackgroundTools.WriteDoor.DoorPass pass) => pass.Refuse(session.Err ?? session.Out);
 
     /// <summary>Why a read-back doesn't match what was sent, or null if it does: the same number of list items and
     /// of paragraphs, and @Everyone there when it was sent.</summary>
@@ -85,7 +127,7 @@ public static partial class Commands
         var config = session.Config;
         var target = config.TargetNamed(targetName);
         var chatId = target.ChatId;
-        var html = HtmlOf(config, file, target);
+        var (markdown, html) = MessageOf(config, file, target);
         var full = PostStore.Normalise(file);
         var earlier = session.Store.Load().Where(r => r.Target == target.Name && PostStore.SameFile(r.File, full)).ToList();
 
@@ -108,22 +150,29 @@ public static partial class Commands
                 : $"Check with: teams-post show {target.Name}. To post it anyway: add --again.");
             return 1;
         }
+        TeamsChat? opened = null;
+        TeamsChat Chat() => opened ??= session.Chat();
+        var members = MembersFor(session, Chat, chatId);
+        BackgroundTools.Outbound.OutboundMessage Guarded() => session.Gate!.Message(target.Name, members, markdown, file);
         if (!yes)
-        {
-            output.WriteLine("Nothing has been sent. Run again with --yes to post.");
-            return 0;
-        }
+            return Previewed(session, session.Gate is null ? null : Guarded, "post", "Nothing has been sent. Run again with --yes to post.");
 
-        var chat = session.Chat();
+        var pass = session.Gate?.Check(Guarded(), "post");
+        if (pass is { Go: false })
+            return Held(session, pass);
+        pass?.Say(output);
+        var chat = Chat();
         var sha = PostStore.Hash(html);
         var postedAt = Stamp(session.Now());
         ChatMessage posted;
         try
         {
             posted = chat.Post(chatId, TeamsMarkdown.Payload(html, target.Mention, chatId));
+            pass?.Sent();
         }
         catch (DeliveryUnknownException error)
         {
+            pass?.Sent();
             session.Store.Add(new PostRecord(full, target.Name, chatId, null, null, sha, "unknown", postedAt));
             session.Log($"post {target.Name}: no answer ({error.Message})");
             output.WriteLine($"No answer from Teams: {error.Message}");
@@ -202,7 +251,7 @@ public static partial class Commands
         }
 
         var chatId = record?.Chat is { Length: > 0 } recorded ? recorded : target.ChatId;
-        var html = HtmlOf(config, file, target);
+        var (markdown, html) = MessageOf(config, file, target);
         var chat = session.Chat();
         ChatMessage current;
         try
@@ -245,18 +294,24 @@ public static partial class Commands
         foreach (var line in diff)
             session.Out.WriteLine(line);
         session.Out.WriteLine();
+        var members = MembersFor(session, () => chat, chatId);
+        BackgroundTools.Outbound.OutboundMessage Guarded() =>
+            session.Gate!.Message(target.Name == ChatTarget ? chatId : target.Name, members, markdown, file);
         if (!yes)
-        {
-            session.Out.WriteLine("Nothing has been sent. Run again with --yes to edit the message.");
-            return 0;
-        }
+            return Previewed(session, session.Gate is null ? null : Guarded, "edit", "Nothing has been sent. Run again with --yes to edit the message.");
 
+        var pass = session.Gate?.Check(Guarded(), "edit");
+        if (pass is { Go: false })
+            return Held(session, pass);
+        pass?.Say(session.Out);
         try
         {
             chat.Edit(chatId, messageId, TeamsMarkdown.Payload(html, target.Mention, chatId));
+            pass?.Sent();
         }
         catch (DeliveryUnknownException error)
         {
+            pass?.Sent();
             if (record is not null)
                 session.Store.Upsert(record with { EditUnknown = sha });
             session.Log($"edit {target.Name} {messageId}: no answer ({error.Message})");

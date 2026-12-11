@@ -5,7 +5,8 @@ message later from the same file. It also lists the chats where someone else spo
 asks in chats that have had no reply (`quiet`), replies
 in any of your chats from a file, quoting the message it answers, and posts into any of your chats
 by its id, or to named people (in the chat you already have with them, or a new one), with files attached (up to 10,
-up to 250 MB each), shared with the chat's members by name.
+up to 250 MB each), shared with the chat's members by name. Every post, reply and edit goes through one write door
+first: right-hand's pause, then the outbound guard on exactly what would leave.
 
 ```
 teams-post post marketing 2026-11-16.md          # shows the message as it will appear; nothing is sent
@@ -20,8 +21,10 @@ teams-post quiet --json                          # your asks with no reply for 2
 teams-post reply "19:...@unq.gbl.spaces" reply.md --to 1763371234567        # preview
 teams-post reply "19:...@unq.gbl.spaces" reply.md --to 1763371234567 --yes
 teams-post post --chat "19:meeting_...@thread.v2" note.md --attach transcript.md --yes
-teams-post post --chat "19:meeting_...@thread.v2" note.md --attach summary.pdf --name "Review 2026-11-17.pdf" --attach summary.md --name "Review 2026-11-17.md"
-teams-post post --people "Paul North, jake.list@example.com" note.md --attach pack.zip --yes
+teams-post post --chat "19:meeting_...@thread.v2" note.md --attach summary.pdf --name "Review 2026-11-17.pdf" --source summary.md --attach summary.md --name "Review 2026-11-17.md"
+teams-post post --people "Alex Morgan, sam.rivers@example.com" note.md --attach pack.zip --allow unread:pack.zip --yes
+teams-post post --chat "19:...@thread.v2" note.md --by auto --yes    # from another tool, unattended: a soft pause holds it
+teams-post capabilities                          # pause, outbound-guard
 ```
 
 It's for messages someone has written and approved as a file (a team update, a reminder with
@@ -34,7 +37,8 @@ Windows (x64) only; nothing else is needed.
 
 1. Download `teams-post-<version>-win-x64.zip` from [Releases](https://github.com/gareth-jones-zen/teams-post/releases).
 2. Unzip it to `%LOCALAPPDATA%\Programs\teams-post`.
-3. Run `teams-post config` to create the settings file, fill in your targets, then `teams-post sign-in`.
+3. Run `teams-post config` to create the settings file (and the outbound guard's kit tier beside it), fill in your
+   targets, then `teams-post sign-in`.
 
 To upgrade, unzip the newer release over the same folder.
 
@@ -53,6 +57,7 @@ asks for each permission only when a command needs it:
 | `unanswered`, `quiet`, `reply` (who you are) | `GET /me` | **User.Read** |
 | `post --chat --yes` | `POST /chats/{chat}/messages` | **ChatMessage.Send** |
 | `post --chat` (reading) | `GET /chats/{chat}[/members]`, `GET /me`, `GET /chats/{chat}/messages/{id}` | **Chat.Read**, **User.Read** |
+| `post <target>`, `edit` (the members, for the outbound guard) | `GET /chats/{chat}/members` | **Chat.Read** |
 | `post --chat --attach --yes` (each file) | `PUT /me/drive/root:/Microsoft Teams Chat Files/{name}:/content`, `GET /me/drive/items/{id}`, `POST /me/drive/items/{id}/invite` | **Files.ReadWrite** |
 | `post --chat --attach --yes` (a file over 4 MB) | `POST /me/drive/root:/Microsoft Teams Chat Files/{name}:/createUploadSession`, then `PUT` (each part), `GET` and `DELETE` to the session's own URL, which carries its own authorisation (no token is sent to it) | **Files.ReadWrite** |
 | `post --people` (reading) | `GET /users?$filter=...` (each person), `GET /me/chats?$expand=members`, `GET /chats/{chat}?$expand=lastMessagePreview` | **User.ReadBasic.All** (or `lookup_scope`), **Chat.Read** |
@@ -112,6 +117,13 @@ draft_marker = "[DRAFT]"            # a file containing this is refused ("" for 
 strip_frontmatter = true            # a leading --- YAML --- block is ignored
 lookup_scope = "User.ReadBasic.All" # optional: the permission post --people looks people up with (User.Read.All works too)
 settle_minutes = 5                  # optional, usually in the base: see below
+pause_file = "%EA_LOCAL%/pause.json"   # optional, usually in the base: right-hand's pause switch (none: never paused)
+org_domains = ["example.com"]       # optional, usually in the base: your organisation's email domains (none: all external)
+journal_file = "%EA_LOCAL%/journal.jsonl"   # optional, usually in the base: each override by hand is a line
+owner_folder = ".."                 # optional: whose team/, me/ and reviews/ hold personnel files (default: ..)
+
+[review]                            # optional: a held unattended send (--by auto) is raised here
+file = "%EA_LOCAL%/pending.json"    # usually from the base; source defaults to "teams-post"
 
 [target.marketing]
 chat = "19:...@thread.v2"
@@ -184,6 +196,7 @@ teams-post unanswered [--hours N] [--json]  chats where someone else spoke last 
 teams-post quiet [--json] [--replied]       your own asks in chats with no reply yet (reads only)
 teams-post reply <chat id> <file.md>        show the reply that would be sent (sends nothing)
 teams-post reply <chat id> <file.md> --yes  send it into that chat, then read it back
+teams-post capabilities                     what it honours, one a line: pause, outbound-guard
 teams-post --version
 
     --again                  post, reply: send a file that has already been sent there
@@ -198,6 +211,13 @@ teams-post --version
                              parts); again for each file, up to 10 a post
     --name NAME              post --attach: the name the --attach before it is uploaded and shown as
                              (default: the file's own)
+    --source FILE            post --attach: the file the --attach before it was made from (a PDF's markdown),
+                             which the outbound guard reads in its place
+    --by hand|auto           post, edit, reply: who's sending: a person (hand, the default) or another tool
+                             running unattended (auto)
+    --allow-term ALIAS       post, edit, reply, with --yes, by hand: send it although the outbound guard found
+                             this need-to-know term (named by its alias); recorded. Again for each
+    --allow ID               the same for any other finding (secret-1, personnel-2, draft, unread:pack.zip)
     --external               post --attach: share the files with members outside your organisation too;
                              post --people: post to guests from outside it
     --hours N                unanswered: look back N hours (1 to 744), instead of [unanswered]
@@ -213,8 +233,66 @@ answer that never came, a chat you aren't in, a member outside your organisation
 `--external`, a file to attach that's missing or over 250 MB, an upload or share that failed, a person `--people`
 can't find or finds more than one of, a chat that couldn't be created); 2 settings, arguments or sign-in (more than 10
 `--attach`, a `--name` without an `--attach` before it, a name OneDrive won't take or two files with the same name,
-`--people` with `--chat` or a target, more than 20 people, `--topic` without `--people` or with one person); 3 `--attach` needs Files.ReadWrite, which no sign-in holds (nothing was
-uploaded or sent).
+`--people` with `--chat` or a target, more than 20 people, `--topic` without `--people` or with one person, an
+`--allow` without `--yes` or with `--by auto`), **or held at the write door** (paused, or the outbound guard found
+something, or couldn't read its settings: nothing was uploaded, created or sent; a preview that would be held exits 2
+too); 3 `--attach` needs Files.ReadWrite, which no sign-in holds (nothing was uploaded or sent).
+
+## Pause and the outbound guard
+
+**Every `post`, `reply` and `edit` passes one write door before anything is uploaded, created or sent**
+(background-tools-lib's `WriteDoor`): right-hand's pause first, then the outbound guard. `show`, `unanswered` and
+`quiet` only read, and open no door.
+
+**Who's sending: `--by hand` (the default) or `--by auto`.** A person who ran it with `--yes` is `hand`; another tool
+running it unattended (meeting-summaries' automatic shares, a scheduled job) passes `--by auto`.
+
+**The pause** (`pause_file`, written by `right-hand pause`; read afresh for each send):
+
+| | `--by auto` | `--by hand` |
+|---|---|---|
+| Soft pause (the default) | Held: exit 2, nothing sent; one `pause/held` review item for teams-post, its count by kind kept current ("teams-post: 2 posts and 1 reply held while paused") | Goes, saying so ("Paused (all) since ..., until ...: this goes because you ran it by hand.") |
+| Hard pause | Held, as above | Held: exit 2 ("... `right-hand resume` first.") |
+| A pause file that won't read | Held | Held (fail closed) |
+
+A pause of `all` or of `teams-post` counts; another tool's doesn't. No `pause_file`: never paused.
+
+**The outbound guard** reads exactly what would leave: the message as written (after the frontmatter is dropped), the
+message file's own frontmatter and place (a `data-sensitivity:` line naming personnel, need-to-know, confidential,
+NDA or restricted; a file under `owner_folder`'s `team/`, `me/` or `reviews/`), and each attached file (markdown, text,
+HTML, `.docx`, `.pptx`; anything else, such as a PDF, through its `--source`). It holds need-to-know terms (by the
+owner's list, with how transcripts mis-hear them), personnel phrases and markers, secrets, drafts, personal data and
+internal host names. Its settings are in tiers beside the settings file: `outbound-guard-kit.toml` (the kit's,
+required; `teams-post config` writes it if it's missing), an organisation's `outbound-guard-<word>.toml`, and the
+owner's `outbound-guard.toml`. A tier that won't read, or a missing kit tier, holds every send.
+
+- **The chat's members decide internal or external.** Every member's address in `org_domains` (or under one): internal.
+  Anyone outside, a member with no address, members that can't be read (a target's chat answering 403 or 404), or no
+  `org_domains`: external, which adds phone numbers, dates of birth and internal host names to what's held. A post to
+  a chat reads its members (in the preview too); `post --people` checks the people named.
+- **Everything found holds the send** (exit 2), before the first upload, before a new chat is made, before the
+  message. The console shows the line with the match masked (`"The █████ launch ..."`) and the alias, never the term;
+  the log names only kinds, aliases and rule ids.
+- **An override is per send, per finding, by hand only:** `--allow-term "code name A"` (an alias) or `--allow ID`
+  (`secret-1`, `personnel-2`, `personal-data-1`, `draft`, `unread:pack.zip`), each repeatable, only with `--yes` and
+  never with `--by auto`. Each override is a journal line (`journal_file`: `what = "override"`, `by = "hand"`, the
+  finding's kind and alias or id, the destination with any term redacted, the SHA-256 of what was checked) and a log
+  line, after the send.
+- **Unattended, a held send is raised** as an `outbound/held` review item (one per message: the destination, the
+  findings' labels, the SHA-256), and a guard that won't read as one item for the tool. By hand nothing is raised:
+  exit 2 tells the person.
+- **The preview** (no `--yes`) shows what `--yes` would meet: the pause's line and the guard's findings, masked, with
+  the flag that would override each, and exits 2 when it would be held. It raises and records nothing.
+- **Nothing teams-post prints or logs for a post, reply or edit carries a need-to-know term**: the preview of the
+  message, an edit's diff, a chat's name, a file's name and the log are redacted to `[code name A]`. What's sent is
+  the message as written.
+
+**What it can't catch** (the guard's own limits): paraphrase, initials and mis-hearings nobody has added; personnel
+detail in plain words; commercial figures; images, zips and a link's target (an unreadable attachment is held, but a
+link isn't an attachment); the right message to the wrong colleague.
+
+**`teams-post capabilities`** prints `pause` and `outbound-guard`, one a line, so `right-hand pause status` can tell
+it honours both.
 
 ## Reading a chat: `show`
 
@@ -508,7 +586,9 @@ That's exactly how Teams stores an @Everyone typed by hand, so everyone in the c
 
 - **Preview by default.** Without `--yes`, `post` and `reply` show where it's going and the message
   as plain text (what the chat will show), and `edit` a line diff of the message in Teams against
-  the file. Nothing is sent. `unanswered`, `quiet` and `show` only read.
+  the file, then what the write door would do. Nothing is sent. `unanswered`, `quiet` and `show` only read.
+- **The write door holds before anything leaves**: a pause, a need-to-know term, a personnel marker, a secret, a
+  draft or a file it can't read is exit 2 with nothing uploaded, created or sent (see Pause and the outbound guard).
 - **A file is posted once per target.** Every post is recorded in the state file (the file's full
   path, target, chat, message id, created time and a SHA-256 of the HTML sent). Posting the same file
   to the same target again is refused, with a pointer to `edit`; `--again` posts it anyway. Two runs
@@ -535,7 +615,8 @@ That's exactly how Teams stores an @Everyone typed by hand, so everyone in the c
   and exits 1. A message just posted can answer "not found" for a moment, so the read waits a few
   seconds for it.
 - **The log** (`log_file`) records each post, reply and edit by target or chat and message id (and the
-  attached files' names), not the text.
+  attached files' names), not the text, with any need-to-know term redacted to its alias; and each hold and override
+  by kind, alias and rule id.
 
 ## Building
 
@@ -551,5 +632,7 @@ The tests run the real Graph client against a fake Teams (and OneDrive) behind a
 an answer, fail a write, refuse Files.ReadWrite or the lookup permission, refuse an upload, take a large file in parts through an upload session
 (and fail a part, lose a part's answer or refuse it), fail a share for someone, not resolve someone whose
 account is gone, look people up in a directory, create a chat (or refuse to, or lose the answer), throttle a read, hold system events (as Microsoft's documentation gives them), ignore the `Prefer`
-header, or store a message differently from how it was sent. Nothing is ever posted, uploaded or shared for real. A tag `v*` builds and
+header, or store a message differently from how it was sent. The write door's tests pause (soft, hard, another
+tool's, a broken file) and give the guard a fictional need-to-know term, then check nothing was written, the exit
+code, the review items and the journal, and that the term is nowhere in the console, the log, the queue or the journal. Nothing is ever posted, uploaded or shared for real. A tag `v*` builds and
 publishes a release.

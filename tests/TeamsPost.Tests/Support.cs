@@ -650,6 +650,9 @@ public sealed class Env : IDisposable
         System.IO.File.WriteAllText(ConfigPath, settings, new UTF8Encoding(false));
         MessageFile = Combine("2026-11-16.md");
         System.IO.File.WriteAllText(MessageFile, Message, new UTF8Encoding(false));
+        // The outbound guard's kit tier, as the kit (or `teams-post config`) puts it beside the settings: without it
+        // every send is held.
+        System.IO.File.WriteAllText(Combine("outbound-guard-kit.toml"), BackgroundTools.Outbound.OutboundGuard.KitTierText, new UTF8Encoding(false));
     }
 
     public string Folder { get; }

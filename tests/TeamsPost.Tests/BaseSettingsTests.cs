@@ -10,6 +10,9 @@ public sealed class BaseSettingsTests : IDisposable
         tenant = "contoso"
         msal_cache = "%EA_LOCAL%/msal-cache.json"
         time_zone = "GMT Standard Time"
+        pause_file = "%EA_LOCAL%/pause.json"
+        journal_file = "%EA_LOCAL%/journal.jsonl"
+        org_domains = ["example.com", "Example.org"]
 
         [paths]
         EA_LOCAL = "C:/Users/me/AppData/Local/claude-ea"
@@ -19,6 +22,10 @@ public sealed class BaseSettingsTests : IDisposable
 
         [git]
         push = true
+
+        [review]
+        file = "%EA_LOCAL%/pending.json"
+        lock = "claude-ea-pending"
         """;
 
     public BaseSettingsTests() => File.WriteAllText(Path.Combine(dir, "base-config.toml"), Base);
@@ -60,6 +67,22 @@ public sealed class BaseSettingsTests : IDisposable
         var config = Load("base = \"base-config.toml\"\n[target.mine]\nchat = \"19:mine@thread.v2\"\n");
         Assert.Equal("19:mine@thread.v2", config.TargetNamed("mine").ChatId);
         Assert.Equal("19:base@thread.v2", config.TargetNamed("base").ChatId);
+    }
+
+    [Fact]
+    public void The_write_doors_settings_come_from_the_base_and_review_only_with_the_section()
+    {
+        var config = Load("base = \"base-config.toml\"\n");
+        Assert.Equal(@"C:\Users\me\AppData\Local\claude-ea\pause.json", config.PauseFile);
+        Assert.Equal(@"C:\Users\me\AppData\Local\claude-ea\journal.jsonl", config.JournalFile);
+        Assert.Equal(["example.com", "example.org"], config.OrgDomains);
+        Assert.Equal(Path.GetDirectoryName(dir), config.OwnerFolder);   // the settings folder's parent
+        Assert.Null(config.Review);
+
+        // [review] with no source of its own: the base's file and lock, and source teams-post
+        var review = Load("base = \"base-config.toml\"\n[review]\n").Review!;
+        Assert.Equal(@"C:\Users\me\AppData\Local\claude-ea\pending.json", review.File);
+        Assert.Equal(("teams-post", "claude-ea-pending"), (review.Source, review.Lock));
     }
 
     [Fact]

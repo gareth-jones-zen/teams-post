@@ -87,7 +87,8 @@ public class PeopleTests
         using var env = Scene();
         env.Teams.AddChat("19:withpat@thread.v2", "group", "Plus Pat", People.Alex, People.Sam, People.Pat);
         File.WriteAllText(env.Combine("a.pdf"), "pdf");
-        Assert.Equal(0, env.Run("post", "--people", "Alex Example, Sam Sample", env.MessageFile, "--topic", "Plans", "--attach", env.Combine("a.pdf")));
+        File.WriteAllText(env.Combine("a.md"), "the source of a.pdf");   // what the outbound guard reads in its place
+        Assert.Equal(0, env.Run("post", "--people", "Alex Example, Sam Sample", env.MessageFile, "--topic", "Plans", "--attach", env.Combine("a.pdf"), "--source", env.Combine("a.md")));
         var lines = Lines(env);
         Assert.Equal("A new group chat would be created with: Alex Example, Sam Sample, named \"Plans\".", lines[0]);
         Assert.Contains("Attached: a.pdf (3 bytes)", lines);
@@ -103,6 +104,7 @@ public class PeopleTests
     {
         using var env = Scene();
         File.WriteAllText(env.Combine("a.pdf"), "pdf");
+        File.WriteAllText(env.Combine("a.md"), "the source of a.pdf");   // what the outbound guard reads in its place
         Assert.Equal(0, env.Run("post", "--people", "Alex Example, Sam Sample", env.MessageFile, "--topic", "Plans", "--yes"));
 
         var create = Created(env);
@@ -160,7 +162,8 @@ public class PeopleTests
     {
         using var env = Scene();
         File.WriteAllText(env.Combine("a.pdf"), "pdf");
-        Assert.Equal(0, env.Run("post", "--people", "Alex Example, Sam Sample", env.MessageFile, "--attach", env.Combine("a.pdf"), "--yes"));
+        File.WriteAllText(env.Combine("a.md"), "the source of a.pdf");   // what the outbound guard reads in its place
+        Assert.Equal(0, env.Run("post", "--people", "Alex Example, Sam Sample", env.MessageFile, "--attach", env.Combine("a.pdf"), "--source", env.Combine("a.md"), "--yes"));
         var writes = env.Teams.Requests.Where(r => r.Method is "PUT" or "POST").Select(r => (r.Method, r.Url)).ToList();
         Assert.Equal([
             ("PUT", "/v1.0/me/drive/root:/Microsoft Teams Chat Files/a.pdf:/content"),
@@ -178,8 +181,9 @@ public class PeopleTests
     {
         using var env = Scene();
         File.WriteAllText(env.Combine("a.pdf"), "pdf");
+        File.WriteAllText(env.Combine("a.md"), "the source of a.pdf");   // what the outbound guard reads in its place
         env.Teams.RefuseCreateChat = System.Net.HttpStatusCode.Forbidden;
-        Assert.Equal(1, env.Run("post", "--people", "Alex Example, Sam Sample", env.MessageFile, "--attach", env.Combine("a.pdf"), "--yes"));
+        Assert.Equal(1, env.Run("post", "--people", "Alex Example, Sam Sample", env.MessageFile, "--attach", env.Combine("a.pdf"), "--source", env.Combine("a.md"), "--yes"));
         var output = env.Out.ToString();
         Assert.Contains("Not sent: the group chat couldn't be created: Teams refused POST /chats (403)", output);
         Assert.Contains("Nothing was posted. Already uploaded to your OneDrive (Microsoft Teams Chat Files): a.pdf, shared with the chat's members.", output);

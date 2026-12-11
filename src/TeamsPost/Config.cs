@@ -3,6 +3,7 @@ using System.Text.RegularExpressions;
 using PyCompat;
 using Tomlyn;
 using Tomlyn.Model;
+using ReviewQueue;
 using WinBackground;
 
 namespace TeamsPost;
@@ -83,6 +84,11 @@ public sealed record Target(string Name, Destination Destination, Mention Mentio
 ///     draft_marker = "[DRAFT]"            # a file containing this is refused ("" for no check)
 ///     strip_frontmatter = true            # a leading --- YAML --- block is ignored
 ///     lookup_scope = "User.ReadBasic.All" # optional: the permission post --people looks people up with
+///     pause_file = "..."                  # optional, usually from the base: right-hand's pause switch
+///     org_domains = ["example.com"]       # optional, usually from the base: the organisation's email domains
+///     journal_file = "..."                # optional, usually from the base: overrides are recorded there
+///     owner_folder = "..."                # optional; default the settings file's folder's parent
+///     [review]                            # optional: held unattended sends are raised there
 ///
 ///     [target.marketing]
 ///     chat = "19:...@thread.v2"
@@ -108,6 +114,15 @@ public sealed partial class Config
         "# draft_marker = \"[DRAFT]\"          # a file containing this is refused (\"\" for no check)\n" +
         "# strip_frontmatter = true          # a leading --- YAML --- block is ignored\n" +
         "# lookup_scope = \"User.ReadBasic.All\" # the permission post --people looks people up with (User.Read.All works too)\n" +
+        "\n" +
+        "# The write door: every post, reply and edit is checked against right-hand's pause and the outbound guard\n" +
+        "# (outbound-guard-kit.toml beside this file, which `teams-post config` writes if it's missing). See the README.\n" +
+        "# pause_file = \"...\"                # right-hand's pause switch (%EA_LOCAL%/pause.json); none: never paused\n" +
+        "# org_domains = [\"example.com\"]     # your organisation's email domains; none: every chat counts as external\n" +
+        "# journal_file = \"...\"              # the activity journal: each override by hand is a line\n" +
+        "# owner_folder = \"...\"              # the folder whose team/, me/ and reviews/ hold personnel files (default: ..)\n" +
+        "# [review]                          # held unattended sends (--by auto) become review items\n" +
+        "# file = \"%LOCALAPPDATA%/my-tools/review.json\"\n" +
         "\n" +
         "# One table per place you post to. The chat id is in the chat's link in Teams (19:...@thread.v2).\n" +
         "# [target.team]\n" +
@@ -135,7 +150,7 @@ public sealed partial class Config
     /// <summary>Every top-level setting: the strict check's list, and what a base file may supply.</summary>
     public static readonly string[] KnownKeys =
         ["login_hint", "tenant", "msal_cache", "state_file", "log_file", "draft_marker", "strip_frontmatter", "lookup_scope", "target", "unanswered", "quiet",
-         Settling.SettingName];
+         Settling.SettingName, Pause.SettingName, BackgroundTools.Outbound.OutboundGuard.OrgDomainsSetting, "journal_file", "owner_folder", "review"];
 
     private static readonly string[] TopKeys = KnownKeys;
 
@@ -162,6 +177,29 @@ public sealed partial class Config
 
     /// <summary>[quiet]: what `quiet` counts as an ask of yours with no reply (0.11.0).</summary>
     public QuietSettings Quiet { get; init; } = new();
+
+    /// <summary>pause_file (usually from the base): right-hand's pause switch, read before every post, reply and edit
+    /// (0.12.0). Null: never paused.</summary>
+    public string? PauseFile { get; init; }
+
+    /// <summary>org_domains (usually from the base): the organisation's email domains. A chat whose members' addresses
+    /// are all in one is internal to the outbound guard; anyone else (or no domains at all) makes it external.</summary>
+    public IReadOnlyList<string> OrgDomains { get; init; } = [];
+
+    /// <summary>journal_file (usually from the base): the activity journal, where each override by hand is a line.
+    /// Null: not journalled.</summary>
+    public string? JournalFile { get; init; }
+
+    /// <summary>owner_folder: the folder whose personnel folders (team/, me/, reviews/) the outbound guard holds a file
+    /// from. Default: the settings file's folder's parent (the kit keeps settings in &lt;folder&gt;/config).</summary>
+    public required string OwnerFolder { get; init; }
+
+    /// <summary>[review]: where a held unattended send (--by auto) is raised (pause/held, outbound/held). Null: only
+    /// logged.</summary>
+    public ReviewSettings? Review { get; init; }
+
+    /// <summary>The folder the settings file is in: the outbound guard's tiers are read from it.</summary>
+    public string Folder => System.IO.Path.GetDirectoryName(Path)!;
 
     /// <summary>settle_minutes (usually from the base): how long after a wake or logon a read's network, sign-in or
     /// file-lock failure is retried quietly (0.7.0); 0 turns it off.</summary>
@@ -282,7 +320,47 @@ public sealed partial class Config
             Unanswered = raw.TryGetValue("unanswered", out var u) ? ReadUnanswered(full, u) : new UnansweredSettings(),
             Quiet = raw.TryGetValue("quiet", out var q) ? ReadQuiet(full, q) : new QuietSettings(),
             SettleMinutes = settleMinutes,
+            PauseFile = OptionalString(raw, Pause.SettingName, full) is { Length: > 0 } pause ? PathSetting(pause, folder, env) : null,
+            OrgDomains = ReadDomains(raw, full),
+            JournalFile = OptionalString(raw, "journal_file", full) is { Length: > 0 } journal ? PathSetting(journal, folder, env) : null,
+            OwnerFolder = OptionalString(raw, "owner_folder", full) is { Length: > 0 } owner
+                ? PathSetting(owner, folder, env)
+                : PyPath.Pure(System.IO.Path.GetDirectoryName(folder) ?? folder),
+            Review = raw.TryGetValue("review", out var r) ? ReadReview(full, r, folder, env) : null,
         };
+    }
+
+    /// <summary>org_domains: a list of domains ("example.com"), each without spaces or an @.</summary>
+    private static IReadOnlyList<string> ReadDomains(TomlTable raw, string file)
+    {
+        var key = BackgroundTools.Outbound.OutboundGuard.OrgDomainsSetting;
+        if (!raw.TryGetValue(key, out var value))
+            return [];
+        if (value is not TomlArray array || array.Any(item => item is not string { Length: > 0 } d || d.Any(char.IsWhiteSpace) || d.Contains('@')))
+            throw new UsageException($"{file}: {key} must be a list of domains, [\"example.com\"].");
+        return array.Cast<string>().Select(d => d.Trim().ToLowerInvariant()).ToList();
+    }
+
+    /// <summary>[review]: the library's ReviewSettings, read strictly; source may be left out (teams-post's held items
+    /// go under the door's own sources, pause and outbound).</summary>
+    private static ReviewSettings ReadReview(string file, object? value, string folder, Func<string, string?> env)
+    {
+        if (value is TomlTable table && !table.ContainsKey("source"))
+        {
+            var copy = new TomlTable();
+            foreach (var (k, v) in table)
+                copy[k] = v;
+            copy["source"] = "teams-post";
+            value = copy;
+        }
+        try
+        {
+            return ReviewSettings.Read(value, file, path => PathSetting(path, folder, env));
+        }
+        catch (FormatException error)
+        {
+            throw new UsageException(error.Message);
+        }
     }
 
     private static readonly string[] UnansweredKeys = ["hours", "working_days", "skip_chats", "skip_senders"];

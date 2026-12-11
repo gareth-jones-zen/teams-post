@@ -1,4 +1,5 @@
 using System.Reflection;
+using BackgroundTools.Outbound;
 using M365Graph;
 using WinBackground;
 
@@ -53,14 +54,14 @@ public sealed class CliHost
 }
 
 /// <summary>teams-post: post a markdown file to a Teams chat, read it back, and edit it later. Exit codes: 0 done;
-/// 1 refused or failed; 2 settings, arguments or sign-in; 3 attaching a file needs Files.ReadWrite, which no
-/// sign-in holds.</summary>
+/// 1 refused or failed; 2 settings, arguments or sign-in, or held at the write door (paused, or the outbound guard
+/// found something: nothing sent); 3 attaching a file needs Files.ReadWrite, which no sign-in holds.</summary>
 public static class Cli
 {
     public const string Prog = "teams-post";
 
     private const string Usage =
-        "usage: teams-post [-h] [--version] [--config CONFIG] {config,sign-in,post,edit,show,unanswered,quiet,reply} ...";
+        "usage: teams-post [-h] [--version] [--config CONFIG] {config,sign-in,post,edit,show,unanswered,quiet,reply,capabilities} ...";
 
     // Explicit "\n" throughout (a raw literal would take the .cs file's line endings).
     public const string Help =
@@ -87,7 +88,8 @@ public static class Cli
         "    teams-post unanswered [--hours N] [--json]  chats where someone else spoke last (reads only)\n" +
         "    teams-post quiet [--json] [--replied]       your own asks in chats with no reply yet (reads only)\n" +
         "    teams-post reply <chat id> <file.md>        show the reply that would be sent (sends nothing)\n" +
-        "    teams-post reply <chat id> <file.md> --yes  send it into that chat, then read it back\n\n" +
+        "    teams-post reply <chat id> <file.md> --yes  send it into that chat, then read it back\n" +
+        "    teams-post capabilities                     what it honours: pause, outbound-guard (one a line)\n\n" +
         "        --again                  post, reply: send a file that has already been sent there\n" +
         "        --target T               edit: which target, when the file went to more than one\n" +
         "        --id MESSAGE_ID          edit: a message by its id (with --target), when there's no record\n" +
@@ -101,6 +103,8 @@ public static class Cli
         "                                 up to 10 a post\n" +
         "        --name NAME              post --attach: the name the --attach before it is uploaded and shown as\n" +
         "                                 (default: the file's own)\n" +
+        "        --source FILE            post --attach: the file the --attach before it was made from (a PDF's\n" +
+        "                                 markdown), which the outbound guard reads in its place\n" +
         "        --external               post --attach: share the files with members outside your organisation too;\n" +
         "                                 post --people: post to guests from outside it\n" +
         "        --hours N                unanswered: look back N hours (default: [unanswered], else 48)\n" +
@@ -108,14 +112,20 @@ public static class Cli
         "        --min-working-days N     quiet: asked at least N working days ago (default: [quiet], else 2)\n" +
         "        --max-working-days N     quiet: and no more than N (default: [quiet], else 15; up to 60)\n" +
         "        --days-off DATES         quiet: these days (YYYY-MM-DD, comma-separated) aren't working days\n" +
-        "        --replied                quiet: also the asks in the window that have had a reply, marked\n\n" +
+        "        --replied                quiet: also the asks in the window that have had a reply, marked\n" +
+        "        --by hand|auto           post, edit, reply: who's sending: a person (hand, the default) or another\n" +
+        "                                 tool running unattended (auto), which a soft pause holds\n" +
+        "        --allow-term ALIAS       post, edit, reply, with --yes, by hand: send it although the outbound guard\n" +
+        "                                 found this need-to-know term (by its alias); recorded. Again for each\n" +
+        "        --allow ID               the same for another finding (secret-1, personnel-2, draft, unread:x.pdf)\n\n" +
         "options:\n" +
         "  -h, --help       show this help message and exit\n" +
         "  --version        show program's version number and exit\n" +
         "  --config CONFIG  settings file (default %APPDATA%\\teams-post\\config.toml)\n\n" +
-        "exit codes: 0 done; 1 refused or failed; 2 settings, arguments or sign-in; 3 --attach needs Files.ReadWrite\n";
+        "exit codes: 0 done; 1 refused or failed; 2 settings, arguments or sign-in, or held (paused, or the outbound\n" +
+        "guard found something: nothing sent); 3 --attach needs Files.ReadWrite\n";
 
-    private static readonly string[] Commands = ["config", "sign-in", "post", "edit", "show", "unanswered", "quiet", "reply"];
+    private static readonly string[] Commands = ["config", "sign-in", "post", "edit", "show", "unanswered", "quiet", "reply", "capabilities"];
 
     public static string Version =>
         typeof(Cli).Assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion ?? "0.0.0";
@@ -133,6 +143,8 @@ public static class Cli
         public List<string>? People;
         public string? Target, File, Id;
         public int Last = 5;
+        public Actor By = Actor.Hand;
+        public List<string> AllowTerms = [], Allow = [];
     }
 
     private sealed class ArgumentsException(string message) : Exception(message);
@@ -208,11 +220,29 @@ public static class Cli
             return 2;
         }
 
+        if (options.Command == "capabilities")
+        {
+            foreach (var capability in BackgroundTools.WriteDoor.WriteDoor.Capabilities)
+                host.Out.WriteLine(capability);
+            return 0;
+        }
+
+        // For a post, reply or edit, the console never shows a need-to-know term (each line redacted to its alias).
+        var output = host.Out;
+        var errors = host.Err;
         try
         {
             if (options.Command == "config")
             {
-                host.Out.WriteLine(TeamsPost.Config.CreateDefault(options.Config ?? host.Env(TeamsPost.Config.EnvConfig), host.Env));
+                var created = TeamsPost.Config.CreateDefault(options.Config ?? host.Env(TeamsPost.Config.EnvConfig), host.Env);
+                host.Out.WriteLine(created);
+                // The outbound guard's kit tier beside it, if it's missing: without it every send is held.
+                var kit = Path.Combine(Path.GetDirectoryName(created)!, GuardTiers.Stem + "-kit.toml");
+                if (!File.Exists(kit))
+                {
+                    File.WriteAllText(kit, OutboundGuard.KitTierText, new System.Text.UTF8Encoding(false));
+                    host.Out.WriteLine($"Wrote the outbound guard's kit tier: {kit}");
+                }
                 return 0;
             }
             var config = TeamsPost.Config.Load(options.Config, host.Env);
@@ -244,14 +274,28 @@ public static class Cli
             }
             var attach = options.Attach.Count == 0 ? null : new AttachRequest(options.Attach, options.External);
             GraphClient? graph = null;
+            SendGate? gate = null;
+            Action<string> sessionLog = log;
+            if (options.Command is "post" or "edit" or "reply")
+            {
+                // The write door (0.12.0): opened once, checked before each send. Its own log lines are safe; the
+                // rest of the log, and the console, have any need-to-know term redacted to its alias.
+                var door = SendGate.Open(config, log, host.Now);
+                gate = new SendGate(door, options.By, Allowances.From(options.AllowTerms, options.Allow), host.Now);
+                sessionLog = line => log(gate.Redact(line));
+                output = new RedactingWriter(host.Out, gate.Redact);
+                errors = new RedactingWriter(host.Err, gate.Redact);
+            }
             var session = new Session
             {
                 Config = config,
                 Chat = () => new TeamsChat(graph ??= host.Graph(config), host.UploadHttp(), host.Wait, config.LookupScope),
-                Out = host.Out,
-                Log = log,
+                Out = output,
+                Err = errors,
+                Log = sessionLog,
                 Now = host.Now,
                 Wait = host.Wait,
+                Gate = gate,
             };
             // Reads and previews send nothing, so a network, sign-in or file-lock failure in the first minutes after
             // a wake or logon is retried quietly (15 s, then every 30 s) until the window has passed (0.7.0). A post,
@@ -278,8 +322,8 @@ public static class Cli
                 // Said on the console too, so a read held just after logging on isn't a silent wait.
                 return Settle.Run(read, line =>
                 {
-                    log(line);
-                    host.Err.WriteLine(line);
+                    sessionLog(line);
+                    errors.WriteLine(line);
                 }, new SettleOptions
                 {
                     Settling = settle.Settling,
@@ -308,25 +352,30 @@ public static class Cli
         }
         catch (RefusedException error)
         {
-            host.Err.WriteLine(error.Message);
+            errors.WriteLine(error.Message);
             return 1;
         }
         catch (FilesConsentException error)
         {
-            host.Err.WriteLine(error.Message);
+            errors.WriteLine(error.Message);
             return 3;
         }
         catch (Exception error) when (error is UsageException or SignInNeededException)
         {
-            host.Err.WriteLine(error.Message + Settle.Note(error));
+            errors.WriteLine(error.Message + Settle.Note(error));
             return 2;
         }
         catch (Exception error)
         {
             // FailureText names where an access denied came from when the message doesn't; the note says when a
             // failure was retried first, just after a wake (0.7.0).
-            host.Err.WriteLine($"{FailureText.Line(error)}{Settle.Note(error)}");
+            errors.WriteLine($"{FailureText.Line(error)}{Settle.Note(error)}");
             return 1;
+        }
+        finally
+        {
+            output.Flush();
+            errors.Flush();
         }
     }
 
@@ -386,6 +435,23 @@ public static class Cli
                 case ("post" or "edit" or "reply", "--yes"):
                     options.Yes = true;
                     break;
+                case ("post" or "edit" or "reply", "--by"):
+                    var by = Value(name, ref i, arg);
+                    try
+                    {
+                        options.By = ActorText.Parse(by);
+                    }
+                    catch (FormatException)
+                    {
+                        throw new ArgumentsException($"argument --by: expected hand or auto, not '{by}'");
+                    }
+                    break;
+                case ("post" or "edit" or "reply", "--allow-term"):
+                    options.AllowTerms.Add(Value(name, ref i, arg));
+                    break;
+                case ("post" or "edit" or "reply", "--allow"):
+                    options.Allow.Add(Value(name, ref i, arg));
+                    break;
                 case ("post" or "reply", "--again"):
                     options.Again = true;
                     break;
@@ -427,6 +493,15 @@ public static class Cli
                     if (options.Attach[^1].Name is { } named)
                         throw new ArgumentsException($"argument --name: {options.Attach[^1].File} is already named '{named}' (each --name follows its own --attach)");
                     options.Attach[^1] = options.Attach[^1] with { Name = attachName };
+                    break;
+                case ("post", "--source"):
+                    // the file the --attach just before it was made from
+                    var source = Value(name, ref i, arg);
+                    if (options.Attach.Count == 0)
+                        throw new ArgumentsException("argument --source: goes after the --attach FILE it was made into");
+                    if (options.Attach[^1].Source is { } given)
+                        throw new ArgumentsException($"argument --source: {options.Attach[^1].File} already has its source, '{given}'");
+                    options.Attach[^1] = options.Attach[^1] with { Source = source };
                     break;
                 case ("post", "--external"):
                     options.External = true;
@@ -536,6 +611,14 @@ public static class Cli
             throw new ArgumentsException($"unrecognized arguments: {string.Join(" ", positional)}");
         if (options.Attach.Count == 0 && options.External && options.People is null)
             throw new ArgumentsException("--external goes with --attach or --people");
+        if (options.AllowTerms.Count + options.Allow.Count > 0)
+        {
+            var flag = options.AllowTerms.Count > 0 ? "--allow-term" : "--allow";
+            if (!options.Yes)
+                throw new ArgumentsException($"argument {flag}: goes with --yes (an override is for one send, by hand); the preview shows what's found");
+            if (options.By == Actor.Auto)
+                throw new ArgumentsException($"argument {flag}: an override is only ever by hand, not with --by auto");
+        }
         return options;
     }
 }
