@@ -192,6 +192,7 @@ public class QuietTests
         Assert.Equal(Lunch, (string?)contact["chat"]);
         Assert.Equal("2026-11-16T11:00:00+00:00", (string?)contact["when"]);
         Assert.Equal("Anyone for lunch?", (string?)contact["text"]);
+        Assert.False((bool)contact["sensitive"]!);
 
         // a named person in a group, and an @mention
         var project = Ask(env, Project);
@@ -236,6 +237,15 @@ public class QuietTests
         }
         Assert.DoesNotContain("review form", env.Out.ToString());
         Assert.DoesNotContain("Bluebird", env.Out.ToString());
+
+        // a contact since that's sensitive keeps its text out too, and says so
+        env.Teams.AddChat("19:catchup0000000000000000000000000@thread.v2", "group", "Catch-up", People.Alex);
+        env.Teams.Say("19:catchup0000000000000000000000000@thread.v2", People.Alex, "<p>Back from sick leave</p>", "2026-11-16T12:00:00Z");
+        Assert.Equal(0, env.Run("quiet", "--json"));
+        var sick = ((JsonArray)Ask(env, AlexChat)["contact_since"]!).Single(c => (string?)c!["chat"] == "19:catchup0000000000000000000000000@thread.v2")!;
+        Assert.True((bool)sick["sensitive"]!);
+        Assert.Null(sick["text"]);
+        Assert.DoesNotContain("sick leave", env.Out.ToString());
 
         Assert.Equal(0, env.Run("quiet"));
         Assert.Contains("(sensitive: the text isn't shown)", env.Out.ToString());

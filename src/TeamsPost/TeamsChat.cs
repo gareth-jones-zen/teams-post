@@ -187,6 +187,27 @@ public sealed partial class TeamsChat(GraphClient graph, HttpClient? uploadHttp 
         return page["value"] is JsonArray items ? items.Select(ChatMessage.Parse).ToList() : [];
     }
 
+    /// <summary>A chat's messages sent since then, newest first, page by page (50 a page) until one is older or pages
+    /// run out; complete is false when there were more to read (from, 0.13.0).</summary>
+    public (IReadOnlyList<ChatMessage> Messages, bool Complete) MessagesSince(string chatId, DateTimeOffset since, int pages)
+    {
+        var messages = new List<ChatMessage>();
+        string? next = $"{Messages(chatId)}?$top=50&$orderby=createdDateTime%20desc";
+        for (var page = 0; page < pages && !string.IsNullOrEmpty(next); page++)
+        {
+            var reply = Read(next, ReadScopes, ChatHeaders);
+            next = (string?)reply["@odata.nextLink"];
+            foreach (var item in reply["value"] as JsonArray ?? [])
+            {
+                var message = ChatMessage.Parse(item);
+                if (message.CreatedAt is { } at && at < since)
+                    return (messages, true);
+                messages.Add(message);
+            }
+        }
+        return (messages, string.IsNullOrEmpty(next));
+    }
+
     /// <summary>Who's signed in: their user id and name (User.Read).</summary>
     public (string Id, string? Name) Me()
     {
@@ -260,13 +281,14 @@ public sealed partial class TeamsChat(GraphClient graph, HttpClient? uploadHttp 
             (string?)u?["mail"] is { Length: > 0 } mail ? mail : null, (string?)u?["userPrincipalName"])).Where(u => u.Id.Length > 0).ToList();
 
     /// <summary>The people in the directory this names exactly: an email address (mail or sign-in name), or a display
-    /// name, matched whole and ignoring case. Empty when no one; several when the name is shared.</summary>
-    public IReadOnlyList<DirectoryUser> FindUsers(string who)
+    /// name, matched whole and ignoring case. Empty when no one; several when the name is shared.
+    /// <para>silent: never a browser to ask for the permission, whoever is at the console (from, 0.13.0).</para></summary>
+    public IReadOnlyList<DirectoryUser> FindUsers(string who, bool silent = false)
     {
         var filter = who.Contains('@', StringComparison.Ordinal)
             ? $"mail eq '{Quoted(who)}' or userPrincipalName eq '{Quoted(who)}'"
             : $"displayName eq '{Quoted(who)}'";
-        var found = Users(Read($"/users?$filter={filter}&{UserFields}&$top=20", LookupScopes));
+        var found = Users(Read($"/users?$filter={filter}&{UserFields}&$top=20", LookupScopes, null, silent ? false : null));
         return found.Where(u => who.Contains('@', StringComparison.Ordinal)
                 ? string.Equals(u.Mail, who, StringComparison.OrdinalIgnoreCase) || string.Equals(u.Upn, who, StringComparison.OrdinalIgnoreCase)
                 : string.Equals(u.Name, who, StringComparison.OrdinalIgnoreCase))
@@ -276,6 +298,11 @@ public sealed partial class TeamsChat(GraphClient graph, HttpClient? uploadHttp 
     /// <summary>Up to five people whose display name starts with this, to suggest when a name matches no one.</summary>
     public IReadOnlyList<DirectoryUser> UsersStartingWith(string text) =>
         Users(Read($"/users?$filter=startswith(displayName,'{Quoted(text)}')&{UserFields}&$top=5", LookupScopes));
+
+    /// <summary>Up to 50 people whose surname starts with this, never asking for the permission in a browser (from's
+    /// close match, 0.13.0).</summary>
+    public IReadOnlyList<DirectoryUser> UsersWithSurname(string surname) =>
+        Users(Read($"/users?$filter=startswith(surname,'{Quoted(surname)}')&{UserFields}&$top=50", LookupScopes, null, false));
 
     /// <summary>The signed-in person's chats with their members' user ids, every page up to ChatSearchPages; complete
     /// is false when there were more. (Graph gives at most 25 members a chat this way, which can't hide an exact
@@ -426,11 +453,11 @@ public sealed partial class TeamsChat(GraphClient graph, HttpClient? uploadHttp 
     /// <summary>A read: retried by M365Graph after a 429, a 5xx or a dropped connection; a 4xx is a
     /// GraphRefusedException, except a throttle that outlasted the tries, which is left as Graph's (Throttled, so held
     /// just after a wake).</summary>
-    private JsonObject Read(string url, string[] scopes, IReadOnlyDictionary<string, string>? headers = null)
+    private JsonObject Read(string url, string[] scopes, IReadOnlyDictionary<string, string>? headers = null, bool? interactive = null)
     {
         try
         {
-            return Graph.GetAsync(url, scopes, headers).GetAwaiter().GetResult();
+            return Graph.RequestAsync(url, HttpMethod.Get, null, scopes, headers, interactive).GetAwaiter().GetResult();
         }
         catch (GraphRequestException error) when ((int)error.Status is >= 400 and < 500 && !error.Throttled)
         {

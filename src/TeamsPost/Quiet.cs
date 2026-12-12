@@ -48,6 +48,10 @@ public sealed record QuietSettings
 
     private static List<Regex> Patterns(IEnumerable<string> texts) => texts.Select(Pattern).ToList();
 
+    /// <summary>Whether any of these texts matches personnel_patterns or never_terms: its text is then kept out.</summary>
+    public bool Sensitive(params string?[] texts) =>
+        texts.Any(t => t is { Length: > 0 } && (PersonnelPatterns.Any(p => p.IsMatch(t)) || NeverTerms.Any(p => p.IsMatch(t))));
+
     /// <summary>That many working days back from now, at the same time of day: a Saturday, a Sunday or a day off
     /// doesn't count.</summary>
     public static DateTimeOffset WorkingDaysBack(DateTimeOffset now, int days, IReadOnlySet<DateOnly> daysOff)
@@ -92,9 +96,10 @@ public static partial class Commands
     /// they're outside the signed-in person's organisation.</summary>
     public sealed record AskedPerson(string? Name, string? Email, string UserId, bool External);
 
-    /// <summary>A message from someone to the signed-in person, in any chat (for contact_since).</summary>
+    /// <summary>A message from someone to the signed-in person, in any chat (for contact_since). Text is null when
+    /// it's sensitive.</summary>
     public sealed record ChatContact(string UserId, string? Name, string Chat, string ChatType, string MessageId, DateTimeOffset At,
-        string? Text);
+        string? Text, bool Sensitive);
 
     /// <summary>The first message from another person after the ask.</summary>
     public sealed record QuietReply(string? From, string? UserId, DateTimeOffset At, string MessageId, bool ByAsked);
@@ -137,8 +142,7 @@ public static partial class Commands
         var unreadable = new List<string>();
         void Exclude(string why) => excluded[why] = excluded.GetValueOrDefault(why) + 1;
 
-        bool Sensitive(params string?[] texts) =>
-            texts.Any(t => t is { Length: > 0 } && (settings.PersonnelPatterns.Any(p => p.IsMatch(t)) || settings.NeverTerms.Any(p => p.IsMatch(t))));
+        bool Sensitive(params string?[] texts) => settings.Sensitive(texts);
 
         // A meeting chat's message counts as contact only where it @mentions the signed-in person, as unanswered.
         void Contact(ChatSummary summary, ChatMessage message)
@@ -150,8 +154,9 @@ public static partial class Commands
             if (skips.SkipsSender(message.From, from))
                 return;
             var text = TextOf(message.Html);
+            var sensitive = Sensitive(text, summary.Topic);
             contacts.Add(new ChatContact(from, message.From, summary.Id, summary.ChatType, message.Id, at,
-                Sensitive(text, summary.Topic) ? null : Trim(text.Replace('\n', ' '), ContactTextLimit)));
+                sensitive ? null : Trim(text.Replace('\n', ' '), ContactTextLimit), sensitive));
         }
 
         foreach (var summary in chat.ChatsSince(since))
@@ -391,6 +396,7 @@ public static partial class Commands
         ["chat"] = c.Chat,
         ["chat_type"] = c.ChatType,
         ["message"] = c.MessageId,
+        ["sensitive"] = c.Sensitive,
         ["text"] = c.Text,
     };
 

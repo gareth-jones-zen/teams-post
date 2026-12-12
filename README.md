@@ -1,8 +1,8 @@
 # teams-post
 
 Posts a markdown file to a Microsoft Teams chat, reads it back to check it landed, and can edit the
-message later from the same file. It also lists the chats where someone else spoke last, and your own
-asks in chats that have had no reply (`quiet`), replies
+message later from the same file. It also lists the chats where someone else spoke last, your own
+asks in chats that have had no reply (`quiet`), and what named people have written to you since a date (`from`); replies
 in any of your chats from a file, quoting the message it answers, and posts into any of your chats
 by its id, or to named people (in the chat you already have with them, or a new one), with files attached (up to 10,
 up to 250 MB each), shared with the chat's members by name. Every post, reply and edit goes through one write door
@@ -18,6 +18,7 @@ teams-post edit 2026-11-16.md --yes
 teams-post show marketing --last 3
 teams-post unanswered --hours 72                 # chats waiting on you (reads only)
 teams-post quiet --json                          # your asks with no reply for 2+ working days (reads only)
+teams-post from --who "Alex Morgan" --since 2026-11-20 --json   # what Alex has written to you since (reads only)
 teams-post reply "19:...@unq.gbl.spaces" reply.md --to 1763371234567        # preview
 teams-post reply "19:...@unq.gbl.spaces" reply.md --to 1763371234567 --yes
 teams-post post --chat "19:meeting_...@thread.v2" note.md --attach transcript.md --yes
@@ -55,6 +56,8 @@ asks for each permission only when a command needs it:
 | `reply --yes` | `POST /chats/{chat}/messages` | **ChatMessage.Send** |
 | `unanswered`, `quiet`, `reply` (reading) | `GET /me/chats`, `GET /chats/{chat}[/members]`, `GET /chats/{chat}/messages` | **Chat.Read** |
 | `unanswered`, `quiet`, `reply` (who you are) | `GET /me` | **User.Read** |
+| `from` | `GET /me`, `GET /me/chats`, `GET /chats/{chat}/messages` (and `/members` for an address or a chat's name) | **Chat.Read**, **User.Read** |
+| `from` (finding each person, if granted) | `GET /users?$filter=...` | **User.ReadBasic.All** (or `lookup_scope`); never asked for |
 | `post --chat --yes` | `POST /chats/{chat}/messages` | **ChatMessage.Send** |
 | `post --chat` (reading) | `GET /chats/{chat}[/members]`, `GET /me`, `GET /chats/{chat}/messages/{id}` | **Chat.Read**, **User.Read** |
 | `post <target>`, `edit` (the members, for the outbound guard) | `GET /chats/{chat}/members` | **Chat.Read** |
@@ -70,7 +73,9 @@ asked for). **User.ReadBasic.All** (reading people's names and addresses from th
 tools use for looking people up) is asked for the first time you post with `--people` (at a console), or ahead of
 time with `teams-post sign-in --people`. **Where it needs an admin and User.Read.All is already granted**, set
 `lookup_scope = "User.Read.All"` in the settings (0.10.1; any permission that reads users' names and addresses will
-do, as calendar-report's `lookup_scope`): `post --people` and `sign-in --people` then ask for that instead.
+do, as calendar-report's `lookup_scope`): `post --people` and `sign-in --people` then ask for that instead. **`from`
+uses the same permission only if the sign-in already holds it**, and never opens a browser to ask: without it, it
+matches the people who wrote in your chats instead.
 **Files.ReadWrite** is asked for the first time you attach a file (at a console), or ahead of time with
 `teams-post sign-in --files`: it's the least Graph accepts for uploading to your OneDrive and sharing the file.
 Many organisations need an admin to approve one or more of these: the sign-in shows an "Approval
@@ -161,7 +166,7 @@ Paths may use `~` and `%VARIABLES%`; a relative path is relative to the settings
 not something silently ignored.
 
 **`settle_minutes`** (0 to 60, default 5; 0 turns it off): for that long after the laptop wakes or you log on, a
-read (`show`, `unanswered`, `quiet`, and every preview without `--yes`) that fails on the network, the sign-in, a file
+read (`show`, `unanswered`, `quiet`, `from`, and every preview without `--yes`) that fails on the network, the sign-in, a file
 another program has open or Graph throttling (a 429 that outlasted Graph's own tries; 0.8.0) is tried again after 15 seconds, then every 30 seconds, with a `settle:` line on the console
 and in the log; once the window has passed, a failure is reported as usual, with "(also failing since 08:44, just
 after waking)". **A post, edit or reply with `--yes` is never retried**: one that failed part-way may already have
@@ -194,6 +199,9 @@ teams-post show <target> [<message id>]     a message, or the newest ones (--las
                                             a chat id works in place of a target
 teams-post unanswered [--hours N] [--json]  chats where someone else spoke last (reads only)
 teams-post quiet [--json] [--replied]       your own asks in chats with no reply yet (reads only)
+teams-post from --who NAME --since DATE [--who NAME --since DATE]... [--json]
+teams-post from --in FILE [--json]          what each person has written to you in chats since that date
+                                            (reads only)
 teams-post reply <chat id> <file.md>        show the reply that would be sent (sends nothing)
 teams-post reply <chat id> <file.md> --yes  send it into that chat, then read it back
 teams-post capabilities                     what it honours, one a line: pause, outbound-guard
@@ -221,11 +229,16 @@ teams-post --version
     --external               post --attach: share the files with members outside your organisation too;
                              post --people: post to guests from outside it
     --hours N                unanswered: look back N hours (1 to 744), instead of [unanswered]
-    --json                   unanswered, quiet: as JSON
+    --json                   unanswered, quiet, from: as JSON
     --min-working-days N     quiet: asked at least N working days ago (1 to 60; default [quiet], else 2)
     --max-working-days N     quiet: and no more than N (1 to 60; default [quiet], else 15)
     --days-off DATES         quiet: these days (YYYY-MM-DD, comma-separated) aren't working days
     --replied                quiet: also the asks in the window that have had a reply, marked
+    --who NAME               from: a person (a display name or an email address); again for each, up to 100
+    --since DATE             from: since this date (YYYY-MM-DD, from its start, local time) or time (ISO 8601):
+                             once for every --who, or once after each
+    --in FILE                from: the people as JSON, [{"who": "...", "since": "YYYY-MM-DD"}, ...] (each may
+                             add "chat", the chat an ask was made in, and "ref")
 ```
 
 **Exit codes:** 0 done; 1 refused or failed (a draft, a second post, a read-back that differs, an
@@ -241,8 +254,8 @@ too); 3 `--attach` needs Files.ReadWrite, which no sign-in holds (nothing was up
 ## Pause and the outbound guard
 
 **Every `post`, `reply` and `edit` passes one write door before anything is uploaded, created or sent**
-(background-tools-lib's `WriteDoor`): right-hand's pause first, then the outbound guard. `show`, `unanswered` and
-`quiet` only read, and open no door.
+(background-tools-lib's `WriteDoor`): right-hand's pause first, then the outbound guard. `show`, `unanswered`,
+`quiet` and `from` only read, and open no door.
 
 **Who's sending: `--by hand` (the default) or `--by auto`.** A person who ran it with `--yes` is `hand`; another tool
 running it unattended (meeting-summaries' automatic shares, a scheduled job) passes `--by auto`.
@@ -420,11 +433,63 @@ candidate has:
 | `external`, `flags`, `signals` | anyone outside; {`direct`, `mentions` (names), `question`}; e.g. ["question", "request: can you", "mention"] |
 | `sensitive`, `text` | the run as plain text, oldest first, the newest kept within 1,500 characters; null when sensitive |
 | `replied`, `replied_by_other`, `reply` | with `--replied`: whether someone answered, whether it was someone not asked, and the first answer {`from`, `user_id`, `when`, `message`, `link`, `by_asked`} |
-| `contact_since` | [{`channel`, `when`, `link`, `chat`, `chat_type`, `message`, `text` (300 characters, or null)}] |
+| `contact_since` | [{`channel`, `when`, `link`, `chat`, `chat_type`, `message`, `sensitive`, `text` (300 characters, or null when sensitive)}] |
 
 `contacts` lists each person's newest message to you in each chat in the window (one-to-one and group chats, and
 meeting chats where they @mentioned you), newest first, in the same shape with `who` {`name`, `user_id`}, so mail
 asks can be joined against chats.
+
+## Written to you since: `from`
+
+For each person named, with a date, the chat messages they've written to you since then: what a waiting-for needs to
+say "they've written to you since". It reads only and never posts.
+
+```
+teams-post from --who "Alex Morgan" --since 2026-11-20 --who sam.rivers@example.com --since 2026-12-01 --json
+teams-post from --who "Alex Morgan" --who "Sam Rivers" --since 2026-11-20      # one date for both
+teams-post from --in people.json --json
+```
+
+`--in` takes a JSON list: `[{"who": "Alex Morgan", "since": "2026-11-20"}, ...]`. Each may add `"chat"`, the chat an
+ask was made in (any message of theirs there counts, mention or not, so a reply in a group chat is seen), and
+`"ref"`, anything, passed back as it came. A date is from its start, local time; a time (`2026-11-20T09:00:00Z`) is
+exact. Up to 100 people a run.
+
+- **Finding each person:** the directory first (`lookup_scope`, User.ReadBasic.All by default, only if the sign-in
+  already holds it): an email address (mail or sign-in name), or a display name matched whole, ignoring case; then,
+  if no one has that name, a close match, the same surname and a first name of three letters or more that starts the
+  other's (Dan and Daniel, Sam and Samantha), marked `close`. Anyone the directory doesn't know (a guest from outside,
+  a name that's different there), or every name when the directory can't be read, is matched against the people who
+  wrote in the chats it read (their display names, or their chats' members' addresses). Each person comes back
+  `resolved`, `ambiguous` (with the `candidates`: give their address instead) or `unresolved` (with `why`; yourself
+  is unresolved).
+- **What counts as written to you,** as `quiet` counts an ask: any message of theirs in a one-to-one with you
+  (`direct`); in a group chat, one that @mentions you (`mention`) or names you (`named`: your full name, or your
+  first name as written); in a meeting chat, only one that @mentions you; and any in the request's own `chat`
+  (`thread`). System events, apps and bots, and deleted messages don't count; `[unanswered]` `skip_chats` are left
+  out (a request's own chat isn't).
+- **It reads** every chat with a message since the earliest date, back to that date, 50 messages a page and at most
+  500 a chat (a chat with more is listed in `truncated`). It reads back at most 90 days: an older date reads from 90
+  days ago, marked `clamped`.
+- **Personnel and need-to-know messages keep their text out,** as in `quiet`: a match of `[quiet]`
+  `personnel_patterns` or `never_terms` in the message or the chat's name marks it `sensitive`, and its `text` is null
+  (the text output says it isn't shown). The link is still given.
+
+`--json` gives one object: `channel` ("chat"), `now`, `read_from` (the earliest date read), `directory` ("read", or
+"unavailable: " and why), `people` (in the order asked), `unreadable` (chats that couldn't be read) and `truncated`.
+Each person has:
+
+| Field | |
+|---|---|
+| `who`, `ref`, `chat` | as asked (`ref` and `chat` only when given) |
+| `since`, `read_from`, `clamped` | the date asked for; the date read from; whether that's later (90 days at most) |
+| `status`, `match`, `close`, `why` | resolved, ambiguous or unresolved; found in the "directory" or the "chats"; by a close match of the name; why not |
+| `person`, `candidates` | {`name`, `email`, `user_id`} when resolved; the same for each when ambiguous |
+| `count`, `latest` | how many messages they've written to you since; the newest one's time (null when none) |
+| `messages` | the newest 20, newest first: [{`channel`, `when`, `chat`, `chat_name`, `chat_type`, `message`, `link`, `why` (direct, thread, mention or named), `sensitive`, `text` (300 characters, or null when sensitive)}] |
+
+**Exit codes:** 0 done, whoever was or wasn't found; 1 a read that failed; 2 settings, arguments, the `--in` file or
+the sign-in.
 
 ## Replying in a chat: `reply`
 
@@ -586,7 +651,7 @@ That's exactly how Teams stores an @Everyone typed by hand, so everyone in the c
 
 - **Preview by default.** Without `--yes`, `post` and `reply` show where it's going and the message
   as plain text (what the chat will show), and `edit` a line diff of the message in Teams against
-  the file, then what the write door would do. Nothing is sent. `unanswered`, `quiet` and `show` only read.
+  the file, then what the write door would do. Nothing is sent. `unanswered`, `quiet`, `from` and `show` only read.
 - **The write door holds before anything leaves**: a pause, a need-to-know term, a personnel marker, a secret, a
   draft or a file it can't read is exit 2 with nothing uploaded, created or sent (see Pause and the outbound guard).
 - **A file is posted once per target.** Every post is recorded in the state file (the file's full

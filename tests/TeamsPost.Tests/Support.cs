@@ -123,6 +123,10 @@ public sealed partial class FakeTeams : HttpMessageHandler
     /// <summary>How many chats /me/chats gives per page.</summary>
     public int ChatPageSize { get; set; } = 50;
 
+    /// <summary>How many messages a chat's message list gives per page at most (fewer when $top asks for fewer), with
+    /// an @odata.nextLink when there are more.</summary>
+    public int MessagePageSize { get; set; } = 50;
+
     /// <summary>Drops a reply's quote (its attachments) as Teams stores it.</summary>
     public bool DropAttachments { get; set; }
 
@@ -275,10 +279,13 @@ public sealed partial class FakeTeams : HttpMessageHandler
     [GeneratedRegex(@"'((?:[^']|'')*)'")]
     private static partial Regex Literal();
 
-    /// <summary>/users?$filter=..., as Graph answers the three filters post --people sends (eq ignores case).</summary>
+    /// <summary>/users?$filter=..., as Graph answers the three filters post --people sends and from's surname one (eq
+    /// ignores case; a surname is the name's last word).</summary>
     private IEnumerable<(string Id, string Name, string? Mail, string? Upn)> Lookup(string query)
     {
         var value = Literal().Match(query).Groups[1].Value.Replace("''", "'", StringComparison.Ordinal);
+        if (query.Contains("startswith(surname,", StringComparison.Ordinal))
+            return Directory.Where(u => u.Name.Split(' ')[^1].StartsWith(value, StringComparison.OrdinalIgnoreCase)).Take(50);
         if (query.Contains("startswith(displayName,", StringComparison.Ordinal))
             return Directory.Where(u => u.Name.StartsWith(value, StringComparison.OrdinalIgnoreCase)).Take(5);
         if (query.Contains("displayName eq", StringComparison.Ordinal))
@@ -356,10 +363,16 @@ public sealed partial class FakeTeams : HttpMessageHandler
             if (id is null)
             {
                 var top = int.Parse(Regex.Match(uri.Query, @"\$top=(\d+)").Groups[1].Value, System.Globalization.CultureInfo.InvariantCulture);
+                var skip = Regex.Match(uri.Query, @"\$skiptoken=(\d+)") is { Success: true } s ? int.Parse(s.Groups[1].Value, System.Globalization.CultureInfo.InvariantCulture) : 0;
+                var size = Math.Min(top, MessagePageSize);
+                var all = Newest(chat).ToList();
                 var list = new JsonArray();
-                foreach (var m in Newest(chat).Take(top))
+                foreach (var m in all.Skip(skip).Take(size))
                     list.Add((JsonNode)ToJson(m));
-                return Json(HttpStatusCode.OK, new JsonObject { ["value"] = list });
+                var page = new JsonObject { ["value"] = list };
+                if (skip + size < all.Count)
+                    page["@odata.nextLink"] = $"https://graph.microsoft.com/v1.0/chats/{chat}/messages?$top={top}&$orderby=createdDateTime%20desc&$skiptoken={skip + size}";
+                return Json(HttpStatusCode.OK, page);
             }
             if (NotFoundFirst > 0)
             {

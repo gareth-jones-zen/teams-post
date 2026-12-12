@@ -338,6 +338,6 @@ public class PeopleTests
         Assert.Equal("Signed in, with Files.ReadWrite and User.Read.All.\n", env.Out.ToString().ReplaceLineEndings("\n"));
 
         Assert.Equal(0, env.Run("sign-in"));
-        Assert.Equal("Signed in.\n  Files.ReadWrite (post --attach): granted\n  User.Read.All (post --people): granted\n", env.Out.ToString().ReplaceLineEndings("\n"));
+        Assert.Equal("Signed in.\n  Files.ReadWrite (post --attach): granted\n  User.Read.All (post --people, from): granted\n", env.Out.ToString().ReplaceLineEndings("\n"));
     }
 }

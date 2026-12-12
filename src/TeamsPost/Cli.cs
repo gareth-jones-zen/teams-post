@@ -61,7 +61,7 @@ public static class Cli
     public const string Prog = "teams-post";
 
     private const string Usage =
-        "usage: teams-post [-h] [--version] [--config CONFIG] {config,sign-in,post,edit,show,unanswered,quiet,reply,capabilities} ...";
+        "usage: teams-post [-h] [--version] [--config CONFIG] {config,sign-in,post,edit,show,unanswered,quiet,from,reply,capabilities} ...";
 
     // Explicit "\n" throughout (a raw literal would take the .cs file's line endings).
     public const string Help =
@@ -87,6 +87,9 @@ public static class Cli
         "                                                a chat id works in place of a target\n" +
         "    teams-post unanswered [--hours N] [--json]  chats where someone else spoke last (reads only)\n" +
         "    teams-post quiet [--json] [--replied]       your own asks in chats with no reply yet (reads only)\n" +
+        "    teams-post from --who NAME --since DATE [--who NAME --since DATE]... [--json]\n" +
+        "    teams-post from --in FILE [--json]          what each person has written to you in chats since that\n" +
+        "                                                date (reads only)\n" +
         "    teams-post reply <chat id> <file.md>        show the reply that would be sent (sends nothing)\n" +
         "    teams-post reply <chat id> <file.md> --yes  send it into that chat, then read it back\n" +
         "    teams-post capabilities                     what it honours: pause, outbound-guard (one a line)\n\n" +
@@ -108,11 +111,17 @@ public static class Cli
         "        --external               post --attach: share the files with members outside your organisation too;\n" +
         "                                 post --people: post to guests from outside it\n" +
         "        --hours N                unanswered: look back N hours (default: [unanswered], else 48)\n" +
-        "        --json                   unanswered, quiet: as JSON\n" +
+        "        --json                   unanswered, quiet, from: as JSON\n" +
         "        --min-working-days N     quiet: asked at least N working days ago (default: [quiet], else 2)\n" +
         "        --max-working-days N     quiet: and no more than N (default: [quiet], else 15; up to 60)\n" +
         "        --days-off DATES         quiet: these days (YYYY-MM-DD, comma-separated) aren't working days\n" +
         "        --replied                quiet: also the asks in the window that have had a reply, marked\n" +
+        "        --who NAME               from: a person (a display name or an email address); again for each, up to\n" +
+        "                                 100\n" +
+        "        --since DATE             from: since this date (YYYY-MM-DD, from its start) or time (ISO 8601): once\n" +
+        "                                 for every --who, or once after each\n" +
+        "        --in FILE                from: the people as JSON, [{\"who\": \"...\", \"since\": \"YYYY-MM-DD\"}, ...]\n" +
+        "                                 (each may add \"chat\": the chat an ask was made in, and \"ref\")\n" +
         "        --by hand|auto           post, edit, reply: who's sending: a person (hand, the default) or another\n" +
         "                                 tool running unattended (auto), which a soft pause holds\n" +
         "        --allow-term ALIAS       post, edit, reply, with --yes, by hand: send it although the outbound guard\n" +
@@ -125,7 +134,7 @@ public static class Cli
         "exit codes: 0 done; 1 refused or failed; 2 settings, arguments or sign-in, or held (paused, or the outbound\n" +
         "guard found something: nothing sent); 3 --attach needs Files.ReadWrite\n";
 
-    private static readonly string[] Commands = ["config", "sign-in", "post", "edit", "show", "unanswered", "quiet", "reply", "capabilities"];
+    private static readonly string[] Commands = ["config", "sign-in", "post", "edit", "show", "unanswered", "quiet", "from", "reply", "capabilities"];
 
     public static string Version =>
         typeof(Cli).Assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion ?? "0.0.0";
@@ -137,6 +146,9 @@ public static class Cli
         public bool Yes, Again, Json, External, Files, Lookup, Replied;
         public int? MinDays, MaxDays;
         public List<DateOnly>? DaysOff;
+        public List<string> Who = [], Since = [];
+        public string? In;
+        public List<TeamsPost.Commands.FromRequest>? FromRequests;
         public List<AttachFile> Attach = [];
         public int? Hours;
         public string? Chat, To, Topic;
@@ -266,7 +278,7 @@ public static class Cli
                     host.Out.WriteLine($"  Files.ReadWrite (post --attach): {host.FilesPermission(config) ?? "granted"}");
                 // The permission post --people looks people up with, as lookup_scope names it (0.10.1).
                 if (!options.Lookup)
-                    host.Out.WriteLine($"  {config.LookupScope} (post --people): "
+                    host.Out.WriteLine($"  {config.LookupScope} (post --people, from): "
                                        + (host.PeoplePermission(config) is { } missing
                                            ? $"{missing}; or {TeamsPost.Commands.LookupScopeFix(config.LookupScope, config.Path)}"
                                            : "granted"));
@@ -312,6 +324,8 @@ public static class Cli
                 "unanswered" => () => TeamsPost.Commands.Unanswered(session, options.Hours, options.Json),
                 "quiet" => () => TeamsPost.Commands.Quiet(session,
                     new TeamsPost.Commands.QuietOptions(options.MinDays, options.MaxDays, options.DaysOff, options.Replied, options.Json)),
+                "from" => () => TeamsPost.Commands.From(session,
+                    options.FromRequests ?? TeamsPost.Commands.ReadFromFile(options.In!), options.Json),
                 "reply" when !options.Yes =>
                     () => TeamsPost.Commands.Reply(session, options.Chat!, options.File!, options.To, false, options.Again),
                 _ => null,
@@ -530,7 +544,19 @@ public static class Cli
                             : throw new ArgumentsException($"argument --days-off: expected dates as YYYY-MM-DD, comma-separated, not '{part}'"));
                     options.DaysOff = [.. (options.DaysOff ?? []), .. daysOff];
                     break;
-                case ("unanswered" or "quiet", "--json"):
+                case ("from", "--who"):
+                    var who = Value(name, ref i, arg).Trim();
+                    if (who.Length == 0)
+                        throw new ArgumentsException("argument --who: expected a name or an email address");
+                    options.Who.Add(who);
+                    break;
+                case ("from", "--since"):
+                    options.Since.Add(Value(name, ref i, arg));
+                    break;
+                case ("from", "--in"):
+                    options.In = Value(name, ref i, arg);
+                    break;
+                case ("unanswered" or "quiet" or "from", "--json"):
                     options.Json = true;
                     break;
                 case ("unanswered", "--hours"):
@@ -553,6 +579,28 @@ public static class Cli
                     positional.Add(arg);
                     break;
             }
+        }
+
+        // from: --who and --since, paired in order (or one --since for every --who); or --in FILE, read when it runs.
+        static List<TeamsPost.Commands.FromRequest>? FromArguments(Options options)
+        {
+            if (options.In is not null)
+            {
+                if (options.Who.Count + options.Since.Count > 0)
+                    throw new ArgumentsException("argument --in: not with --who or --since (one or the other)");
+                return null;
+            }
+            if (options.Who.Count == 0)
+                throw new ArgumentsException("from needs --who NAME --since DATE (again for each person), or --in FILE");
+            if (options.Who.Count > TeamsPost.Commands.MaxFromPeople)
+                throw new ArgumentsException($"argument --who: up to {TeamsPost.Commands.MaxFromPeople} people");
+            if (options.Since.Count == 0)
+                throw new ArgumentsException("argument --since: required (a date, YYYY-MM-DD, or a time)");
+            if (options.Since.Count != 1 && options.Since.Count != options.Who.Count)
+                throw new ArgumentsException($"argument --since: give one for every --who, or one after each ({options.Who.Count} --who, {options.Since.Count} --since)");
+            var since = options.Since.Select(text => TeamsPost.Commands.ParseSince(text)
+                ?? throw new ArgumentsException($"argument --since: expected a date (YYYY-MM-DD) or a time (2026-11-20T09:00:00Z), not '{text}'")).ToList();
+            return options.Who.Select((who, n) => new TeamsPost.Commands.FromRequest(who, since[options.Since.Count == 1 ? 0 : n])).ToList();
         }
 
         static int Days(string name, string text) =>
@@ -605,6 +653,9 @@ public static class Cli
             case "reply":
                 options.Chat = Take("chat id, file");
                 options.File = Take("file");
+                break;
+            case "from":
+                options.FromRequests = FromArguments(options);
                 break;
         }
         if (positional.Count > 0)
